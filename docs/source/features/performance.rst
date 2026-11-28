@@ -151,8 +151,16 @@ off on floods, so raising them is safe.
 
 Media and CDN pool sessions ping every ``VEKGRAM_MEDIA_PING_INTERVAL`` (30) seconds instead
 of every 5: a dozen pooled file connections do not need a 5 s keepalive each. The main session
-still pings every 5 s. Dropped updates are counted on ``dispatcher.dropped_updates``; the
-handler queue size is ``VEKGRAM_UPDATE_QUEUE`` (1024).
+still pings every 5 s. CDN sessions are pooled per datacenter and reused across downloads
+(each one costs a full auth-key handshake), and idle ones are reaped after
+``VEKGRAM_MEDIA_SESSION_IDLE_TIMEOUT``. Dropped updates are counted on
+``dispatcher.dropped_updates``; the handler queue size is ``VEKGRAM_UPDATE_QUEUE`` (1024).
+
+Downloads to disk are resumable: a failed or stopped transfer keeps its ``.temp`` file and a
+``.temp.parts`` sidecar of completed chunks, and the next attempt for the same file skips
+those chunks instead of restarting from zero. Progress callbacks fire per chunk for files up
+to ~100 chunks and at about 100 steps beyond that. An upload whose queue stays full with no
+part completing for ``VEKGRAM_UPLOAD_STALL_TIMEOUT`` (300) seconds is declared stalled.
 
 Under a flood or an overloaded handler queue the *gates* stagger the retries and the logs stay
 readable: each flood gate (session, direct transfer, upload, CDN) and each update-queue overload
@@ -220,7 +228,10 @@ Environment knobs
       - seconds a transfer part may take
     * - ``VEKGRAM_MEDIA_SESSION_IDLE_TIMEOUT``
       - 300
-      - seconds before a pooled session is reaped
+      - seconds before a pooled media/CDN session is reaped
+    * - ``VEKGRAM_UPLOAD_STALL_TIMEOUT``
+      - 300
+      - seconds a full upload queue may sit idle before the upload is declared stalled
     * - ``VEKGRAM_TCP_TIMEOUT``
       - 10
       - seconds on a socket read

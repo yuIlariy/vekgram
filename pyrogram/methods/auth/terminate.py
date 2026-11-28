@@ -81,6 +81,7 @@ class Terminate:
                 *self.sessions.values(),
                 *self.media_sessions.values(),
                 *(s for pool in self.media_session_pools.values() for s in pool),
+                *(s for pool in getattr(self, "cdn_session_pools", {}).values() for s in pool),
             ]:
                 try:
                     await session.stop()
@@ -90,6 +91,7 @@ class Terminate:
             self.sessions.clear()
             self.media_sessions.clear()
             self.media_session_pools.clear()
+            getattr(self, "cdn_session_pools", {}).clear()
 
             self.updates_watchdog_event.set()
 

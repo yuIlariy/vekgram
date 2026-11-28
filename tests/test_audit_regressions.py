@@ -1781,7 +1781,10 @@ async def test_stop_transmission_from_the_callback_still_stops_both_ways(tmp_pat
         (file_id(), str(tmp_path), "out.bin", False, 3 * CHUNK, stop_on_second, ())
     )
 
-    assert result is None and not (tmp_path / "out.bin.temp").exists()
+    # a stopped download returns None and stops reporting, but keeps its temp
+    # file and sidecar: that is what makes the next attempt resume, not restart
+    assert result is None and (tmp_path / "out.bin.temp").exists()
+    assert (tmp_path / "out.bin.temp.parts").exists()
     assert len(calls) == 2, f"download kept reporting after the stop: {calls}"
 
     calls.clear()
@@ -3814,11 +3817,14 @@ async def test_a_media_session_handed_out_is_not_reaped_before_its_first_request
     class _Client:
         _get_media_session_pool = pyrogram.Client._get_media_session_pool
         reap_media_sessions = pyrogram.Client.reap_media_sessions
+        _reap_session_pool = pyrogram.Client._reap_session_pool
         MEDIA_SESSION_IDLE_TIMEOUT = 300
 
         def __init__(self):
             self.media_session_pools = {2: [_MediaSession()]}
             self._media_sessions_locks = {}
+            self.cdn_session_pools = {}
+            self._cdn_sessions_locks = {}
             self.media_sessions = {}
             self.sessions = {}
             self._session_locks = {}
