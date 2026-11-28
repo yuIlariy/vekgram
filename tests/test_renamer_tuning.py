@@ -416,12 +416,13 @@ async def test_no_gap_recovery_when_nothing_was_dropped():
 
 
 def test_fast_extra_bundles_warpcrypto_and_uvloop():
-    import tomllib
+    # plain text, not tomllib: the suite also runs on 3.10
+    import re
 
-    with open("pyproject.toml", "rb") as f:
-        data = tomllib.load(f)
+    text = open("pyproject.toml", encoding="utf-8").read()
+    fast_block = re.search(r'^fast = \[(.*?)^\]', text, re.M | re.S).group(1)
 
-    fast = data["project"]["optional-dependencies"]["fast"]
-    assert any(x.startswith("warpcrypto") for x in fast)
-    assert any(x.startswith("uvloop") for x in fast)
-    assert any(x.startswith("warpcrypto") for x in data["project"]["dependencies"])
+    assert '"warpcrypto' in fast_block
+    assert '"uvloop' in fast_block
+    deps = re.search(r'^dependencies = \[(.*?)^\]', text, re.M | re.S).group(1)
+    assert '"warpcrypto' in deps, "warpcrypto must stay a core dependency"
