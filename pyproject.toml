@@ -68,6 +68,9 @@ dev = [
     "poethepoet>=0.32",
 ]
 fast = [
+    # warpcrypto is a core dependency and always installed; it is listed here as
+    # well so `vekgram[fast]` visibly bundles uvloop + warpcrypto on PyPI
+    "warpcrypto>=2.0.8",
     "uvloop<=0.23.0; (sys_platform == 'darwin' or sys_platform == 'linux') and platform_python_implementation == 'CPython'",
 ]
 mongo = [

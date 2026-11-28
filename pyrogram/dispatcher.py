@@ -155,7 +155,11 @@ class Dispatcher:
         )
         self.dropped_updates = 0
         self._drop_warned = False
+        self._drops_pending = False
         self.groups = OrderedDict()
+        # workers read this lock-free: the handler-edit barrier swaps the tuple
+        # atomically, so no lock is taken per update just to snapshot the groups
+        self._groups_snapshot = ()
 
         self.listeners = getattr(client, "listeners", None)
         self.listener_types = {
@@ -391,11 +395,35 @@ class Dispatcher:
 
         self.update_parsers = {key: value for key_tuple, value in self.update_parsers.items() for key in key_tuple}
 
+    def _schedule_gap_recovery(self):
+        """Recover pts gaps once a dropped-updates episode ends.
+
+        Dropped updates are exactly when sequence gaps appear, and waiting for
+        the 15-minute watchdog to notice is too late for a renamer bot.
+        """
+        if not self._drops_pending:
+            return
+
+        self._drops_pending = False
+        client = self.client
+        recover = getattr(client, "recover_gaps", None)
+        loop = getattr(client, "loop", None)
+
+        if callable(recover) and loop is not None and not getattr(client, "skip_updates", False):
+            async def _run():
+                try:
+                    await recover()
+                except Exception:
+                    log.exception("Gap recovery after a dropped-updates episode failed")
+
+            utils.run_in_background(_run(), loop)
+
     async def enqueue_update(self, update, users, chats) -> bool:
         """Hand an update to the workers, waiting for room. Returns False if dropped."""
         try:
             self.updates_queue.put_nowait((update, users, chats))
             self._drop_warned = False  # room in the queue: any overload episode ended
+            self._schedule_gap_recovery()
             return True
         except asyncio.QueueFull:
             pass
@@ -410,6 +438,7 @@ class Dispatcher:
                 )
 
             self.dropped_updates += 1
+            self._drops_pending = True
             return False
 
         try:
@@ -429,9 +458,11 @@ class Dispatcher:
                     self.dropped_updates + 1
                 )
             self.dropped_updates += 1
+            self._drops_pending = True
             return False
         else:
             self._drop_warned = False  # the queue drained: a new episode warns again
+            self._schedule_gap_recovery()
             return True
 
     async def start(self):
@@ -445,6 +476,8 @@ class Dispatcher:
                     await self.client.start_handler(self.client)
                 except Exception as e:
                     log.exception(e)
+
+            self._drops_pending = False
 
             if not self.client.no_updates:
                 for i in range(self.client.workers):
@@ -520,6 +553,7 @@ class Dispatcher:
 
             if clear_handlers:
                 self.groups.clear()
+                self._groups_snapshot = ()
 
             log.info("Stopped %s HandlerTasks", self.client.workers)
 
@@ -556,6 +590,8 @@ class Dispatcher:
                 if handler not in self.groups[group]:
                     self.groups[group].append(handler)
 
+                self._groups_snapshot = tuple(self.groups.items())
+
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -564,6 +600,7 @@ class Dispatcher:
                 self.groups = OrderedDict(sorted(self.groups.items()))
             if handler not in self.groups[group]:
                 self.groups[group].append(handler)
+            self._groups_snapshot = tuple(self.groups.items())
         else:
             utils.run_in_background(fn(), loop)
 
@@ -580,6 +617,8 @@ class Dispatcher:
                 if not self.groups[group]:
                     del self.groups[group]
 
+                self._groups_snapshot = tuple(self.groups.items())
+
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -587,6 +626,7 @@ class Dispatcher:
                 self.groups[group].remove(handler)
                 if not self.groups[group]:
                     del self.groups[group]
+            self._groups_snapshot = tuple(self.groups.items())
         else:
             utils.run_in_background(fn(), loop)
 
@@ -671,10 +711,7 @@ class Dispatcher:
                             self.client, listener_type, parsed_update
                         )
 
-                async with lock:
-                    groups_snapshot = list(self.groups.items())
-
-                for group, handlers in groups_snapshot:
+                for group, handlers in self._groups_snapshot:
                     for handler in handlers:
                         if isinstance(handler, ErrorHandler):
                             continue

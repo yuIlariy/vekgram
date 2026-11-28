@@ -469,6 +469,7 @@ class FakeSession:
         self.last_packet_received = 0
         self._backoff_until = 0.0
         self._backoff_gate = asyncio.Lock()
+        self._backoff_warned = False
         self.client = type("C", (), {"name": "fake"})()
 
     async def send(self, query, timeout):
@@ -589,6 +590,7 @@ class ErrorSession:
         self._flood_warned = False
         self._backoff_gate = asyncio.Lock()
         self._backoff_until = 0.0
+        self._backoff_warned = False
 
     async def send(self, query, timeout):
         self.sent += 1
@@ -1025,3 +1027,100 @@ async def test_a_5xx_waits_longer_each_time():
         assert base - 0.5 <= got <= base + 1.0, (
             f"slept {slept}; a DC that keeps answering 5xx needs room to recover"
         )
+
+
+async def test_5xx_retries_warn_once_per_backoff_episode(caplog, monkeypatch):
+    import logging
+
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda d, *a: real_sleep(0))
+
+    session = ErrorSession(BadGateway("overloaded"), fail_times=8)
+
+    with caplog.at_level(logging.WARNING, logger="pyrogram.session.session"):
+        result = await Session._invoke(session, FakeQuery(), 10, 1, 1)
+
+    assert result == "answer"
+    assert session.sent == 9
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and "Retrying" in r.getMessage()]
+    assert len(warnings) == 1, (
+        f"8 retried attempts in one episode must produce one warning, got {len(warnings)}:\n{caplog.text}"
+    )
+
+
+async def test_a_success_ends_the_backoff_episode(caplog, monkeypatch):
+    import logging
+
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda d, *a: real_sleep(0))
+
+    session = ErrorSession(BadGateway("overloaded"), fail_times=3)
+
+    with caplog.at_level(logging.WARNING, logger="pyrogram.session.session"):
+        assert await Session._invoke(session, FakeQuery(), 10, 1, 1) == "answer"
+        caplog.clear()
+        # a later independent failure after the success is a new episode: warns again
+        session.fail_times = session.sent + 2
+        assert await Session._invoke(session, FakeQuery(), 10, 1, 1) == "answer"
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and "Retrying" in r.getMessage()]
+    assert len(warnings) == 1, f"the second episode must warn again, exactly once:\n{caplog.text}"
+
+
+async def test_flood_premium_wait_is_capped_for_non_premium(monkeypatch):
+    from pyrogram.errors import FloodPremiumWait
+
+    class PremiumFloodSession(FloodSession):
+        async def send(self, query, timeout):
+            self.sent += 1
+            if self.sent == 1:
+                raise FloodPremiumWait(value=50, rpc_name="test.Fake")
+            return "answer"
+
+    slept = []
+    real_sleep = asyncio.sleep
+
+    async def sleep(delay, *args):
+        slept.append(delay)
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    session = PremiumFloodSession(flood_times=1, amount=50)
+    result = await Session._invoke(session, FakeQuery(), 3, 1, 60)
+
+    assert result == "answer"
+    assert len(slept) == 1 and slept[0] <= 31, (
+        f"a non-premium account must not park for the whole premium wait: slept {slept}"
+    )
+
+
+async def test_flood_premium_wait_is_not_capped_for_premium(monkeypatch):
+    from pyrogram.errors import FloodPremiumWait
+    from types import SimpleNamespace
+
+    class PremiumFloodSession(FloodSession):
+        async def send(self, query, timeout):
+            self.sent += 1
+            if self.sent == 1:
+                raise FloodPremiumWait(value=5, rpc_name="test.Fake")
+            return "answer"
+
+    slept = []
+    real_sleep = asyncio.sleep
+
+    async def sleep(delay, *args):
+        slept.append(delay)
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    session = PremiumFloodSession(flood_times=1, amount=5)
+    session.client = SimpleNamespace(name="fake", me=SimpleNamespace(is_premium=True))
+
+    result = await Session._invoke(session, FakeQuery(), 3, 1, 60)
+
+    assert result == "answer"
+    assert len(slept) == 1 and 4 <= slept[0] <= 6, (
+        f"a premium account waits the full (small) premium wait: slept {slept}"
+    )

@@ -16,6 +16,7 @@
 #  You should have received a copy of the GNU Lesser General Public License
 #  along with Pyrogram.  If not, see <http://www.gnu.org/licenses/>.
 
+import asyncio
 import io
 import os
 import re
@@ -51,11 +52,12 @@ async def resolve_input_media(
 
     if isinstance(media, types.InputMediaPhoto):
         if isinstance(media.media, io.BytesIO) or os.path.isfile(media.media):
+            media_file = await client.save_file(media.media)
             uploaded_media = await client.invoke(
                 raw.functions.messages.UploadMedia(
                     peer=await client.resolve_peer(chat_id),
                     media=raw.types.InputMediaUploadedPhoto(
-                        file=await client.save_file(media.media),
+                        file=media_file,
                         spoiler=media.has_spoiler
                     )
                 )
@@ -120,14 +122,18 @@ async def resolve_input_media(
                 )
 
         if isinstance(media.media, io.BytesIO) or os.path.isfile(media.media):
+            thumb_file, media_file = await asyncio.gather(
+                client.save_file(media.thumb),
+                client.save_file(media.media),
+            )
             uploaded_media = await client.invoke(
                 raw.functions.messages.UploadMedia(
                     peer=await client.resolve_peer(chat_id),
                     media=raw.types.InputMediaUploadedDocument(
                         mime_type=client.guess_mime_type(media.media) or "video/mp4",
-                        thumb=await client.save_file(media.thumb),
+                        thumb=thumb_file,
                         spoiler=media.has_spoiler,
-                        file=await client.save_file(media.media),
+                        file=media_file,
                         video_cover=vcover_file,
                         video_timestamp=media.video_start_timestamp,
                         attributes=[
@@ -174,13 +180,17 @@ async def resolve_input_media(
             )
     elif isinstance(media, types.InputMediaAudio):
         if isinstance(media.media, io.BytesIO) or os.path.isfile(media.media):
+            thumb_file, media_file = await asyncio.gather(
+                client.save_file(media.thumb),
+                client.save_file(media.media),
+            )
             media = await client.invoke(
                 raw.functions.messages.UploadMedia(
                     peer=await client.resolve_peer(chat_id),
                     media=raw.types.InputMediaUploadedDocument(
                         mime_type=client.guess_mime_type(media.media) or "audio/mpeg",
-                        thumb=await client.save_file(media.thumb),
-                        file=await client.save_file(media.media),
+                        thumb=thumb_file,
+                        file=media_file,
                         attributes=[
                             raw.types.DocumentAttributeAudio(
                                 duration=media.duration,
@@ -214,14 +224,18 @@ async def resolve_input_media(
             media = utils.get_input_media_from_file_id(media.media, FileType.AUDIO)
     elif isinstance(media, types.InputMediaAnimation):
         if isinstance(media.media, io.BytesIO) or os.path.isfile(media.media):
+            thumb_file, media_file = await asyncio.gather(
+                client.save_file(media.thumb),
+                client.save_file(media.media),
+            )
             uploaded_media = await client.invoke(
                 raw.functions.messages.UploadMedia(
                     peer=await client.resolve_peer(chat_id),
                     media=raw.types.InputMediaUploadedDocument(
                         mime_type=client.guess_mime_type(media.media) or "video/mp4",
-                        thumb=await client.save_file(media.thumb),
+                        thumb=thumb_file,
                         spoiler=media.has_spoiler,
-                        file=await client.save_file(media.media),
+                        file=media_file,
                         attributes=[
                             raw.types.DocumentAttributeVideo(
                                 supports_streaming=True,
@@ -259,13 +273,17 @@ async def resolve_input_media(
             media = utils.get_input_media_from_file_id(media.media, FileType.ANIMATION)
     elif isinstance(media, types.InputMediaDocument):
         if isinstance(media.media, io.BytesIO) or os.path.isfile(media.media):
+            thumb_file, media_file = await asyncio.gather(
+                client.save_file(media.thumb),
+                client.save_file(media.media),
+            )
             media = await client.invoke(
                 raw.functions.messages.UploadMedia(
                     peer=await client.resolve_peer(chat_id),
                     media=raw.types.InputMediaUploadedDocument(
                         mime_type=client.guess_mime_type(media.media) or "application/zip",
-                        thumb=await client.save_file(media.thumb),
-                        file=await client.save_file(media.media),
+                        thumb=thumb_file,
+                        file=media_file,
                         attributes=[
                             raw.types.DocumentAttributeFilename(
                                 file_name=utils.get_file_name(

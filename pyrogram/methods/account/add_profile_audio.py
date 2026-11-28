@@ -16,6 +16,7 @@
 #  You should have received a copy of the GNU Lesser General Public License
 #  along with Pyrogram.  If not, see <http://www.gnu.org/licenses/>.
 
+import asyncio
 import os
 from typing import BinaryIO, Callable, Optional, Union
 
@@ -106,9 +107,9 @@ class AddProfileAudio:
                     mime_type = self.guess_mime_type(audio) or "audio/mpeg"
                     if mime_type == "audio/ogg":
                         mime_type = "audio/opus"
-                    thumb = await self.save_file(thumb)
-                    file = await self.save_file(
-                        audio, progress=progress, progress_args=progress_args
+                    thumb, file = await asyncio.gather(
+                        self.save_file(thumb),
+                        self.save_file(audio, progress=progress, progress_args=progress_args),
                     )
 
                     uploaded_media = await self.invoke(
@@ -143,8 +144,10 @@ class AddProfileAudio:
                 ) or "audio/mpeg"
                 if mime_type == "audio/ogg":
                     mime_type = "audio/opus"
-                thumb = await self.save_file(thumb)
-                file = await self.save_file(audio, progress=progress, progress_args=progress_args)
+                thumb, file = await asyncio.gather(
+                    self.save_file(thumb),
+                    self.save_file(audio, progress=progress, progress_args=progress_args),
+                )
 
                 uploaded_media = await self.invoke(
                     raw.functions.messages.UploadMedia(
