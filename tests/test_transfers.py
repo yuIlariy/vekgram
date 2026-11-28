@@ -1383,3 +1383,65 @@ def test_resolve_download_dir_caches_and_creates(tmp_path):
 
     os.rmdir(first)
     assert resolve_download_dir(target) == first, "cached: not recreated behind our back"
+
+
+# ------------------------------------------- regression: path workdir bug
+
+
+async def test_download_media_with_the_default_directory_accepts_a_path_workdir(tmp_path):
+    # download_media passes workdir / "downloads/" (a pathlib.Path) as the
+    # directory; handle_download must not choke on it (v3.3.3 TypeError)
+    dc = FakeDC(3 * CHUNK, step=0)
+    client = make_e2e_client(dc, "pathdir", sessions=2)
+    client.workdir = tmp_path
+
+    async def stop():
+        pass
+
+    for s in await client._get_media_session_pool(2, 2):
+        s.stop = stop
+
+    media = fake_media("clip.bin")
+    media.file_size = 3 * CHUNK
+
+    result = await client.download_media(media)
+
+    assert os.path.dirname(result) == str(tmp_path / "downloads")
+    with open(result, "rb") as handle:
+        assert len(handle.read()) == 3 * CHUNK
+
+
+async def test_a_sidecar_without_its_temp_file_does_not_resume_into_holes(tmp_path):
+    # a crash that lost the temp file but kept the sidecar must start over,
+    # not skip chunks that are no longer on disk
+    import struct
+
+    (tmp_path / "out.bin.temp.parts").write_bytes(struct.pack("<Q", CHUNK) * 3)
+
+    chunks = [bytes([i]) * CHUNK for i in range(4)]
+    client = FakeClient(chunks)
+
+    path = await client.handle_download(
+        (file_id(), str(tmp_path), "out.bin", False, 4 * CHUNK, None, ())
+    )
+
+    with open(path, "rb") as handle:
+        assert handle.read() == b"".join(chunks)
+
+
+def test_resolve_download_dir_accepts_path_objects_and_recreates(tmp_path):
+    import shutil
+    from pathlib import Path
+
+    from pyrogram.client import resolve_download_dir, _resolved_download_dirs
+
+    _resolved_download_dirs.clear()
+    target = Path(tmp_path) / "dl"
+
+    first = resolve_download_dir(target)
+    assert first == os.path.abspath(str(target))
+    assert os.path.isdir(first)
+
+    shutil.rmtree(first)
+    assert resolve_download_dir(target) == first
+    assert os.path.isdir(first), "a deleted directory is recreated, not trusted from cache"

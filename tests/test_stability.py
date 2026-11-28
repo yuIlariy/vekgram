@@ -2514,3 +2514,45 @@ async def test_an_unbounded_start_says_something_before_the_second_minute(monkey
         f"that cannot reach Telegram looks hung with no output at all "
         f"({_NeverConnects.attempts} attempts made silently)"
     )
+
+
+async def test_small_packets_are_handled_inline_and_big_ones_still_get_a_task(monkeypatch):
+    import pyrogram.session.session as session_mod
+    from pyrogram.raw.types import Pong
+
+    session = make_session()
+    body = Pong(msg_id=5, ping_id=0).write()
+    monkeypatch.setattr(session_mod.warpcrypto, "unpack_message", unpacked_as(5, body))
+
+    result = session_mod.Result()
+    session.results[5] = result
+
+    packets = [b"\x00" * 64, b"\x00" * (Session.INLINE_CRYPTO_MAX + 1)]
+
+    class TwoPackets(RecordingConnection):
+        def __init__(self):
+            super().__init__()
+            self.i = 0
+
+        async def recv(self):
+            if self.i < len(packets):
+                packet = packets[self.i]
+                self.i += 1
+                return packet
+            await asyncio.sleep(3600)
+
+    session.connection = TwoPackets()
+    worker = asyncio.ensure_future(session.recv_worker())
+
+    try:
+        for _ in range(50):
+            if result.event.is_set():
+                break
+            await asyncio.sleep(0)
+
+        assert result.event.is_set(), "the pending result was never resolved"
+        assert not session._packet_tasks, "inline-handled packets must not leave tasks behind"
+        assert not session._packet_semaphore.locked(), "the big packet's slot was returned"
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
