@@ -263,11 +263,13 @@ def write_at(fd: int, data: bytes, offset: int) -> None:
 _resolved_download_dirs: "dict[str, str]" = {}
 
 
-def resolve_download_dir(directory: str) -> str:
+def resolve_download_dir(directory) -> str:
     """Absolute path of *directory*, created once and cached per directory string."""
+    # download_media hands in a pathlib.Path (workdir / ...); re.sub needs a str
+    directory = os.fspath(directory)
     resolved = _resolved_download_dirs.get(directory)
 
-    if resolved is None:
+    if resolved is None or not os.path.isdir(resolved):
         os.makedirs(directory, exist_ok=True)
         resolved = os.path.abspath(re.sub("\\\\", "/", directory))
 
@@ -1715,6 +1717,9 @@ class Client(Methods):
             if resume_offsets is not None and os.path.exists(temp_file_path):
                 file = open(temp_file_path, "r+b")
             else:
+                # a sidecar without its temp file records chunks that are not on
+                # disk: resuming from it would leave holes, so start over instead
+                resume_offsets = None
                 file = open(temp_file_path, "w+b")
 
             if file_size > 0:
