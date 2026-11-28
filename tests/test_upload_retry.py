@@ -157,3 +157,19 @@ async def test_simultaneous_floods_share_one_gate(tmp_path, monkeypatch, caplog)
     assert caplog.text.count("Retrying upload part") == 1, (
         f"3 flooded parts must produce one warning per episode, not three:\n{caplog.text}"
     )
+
+
+def test_stall_timeout_defaults_to_300_and_is_env_tunable(monkeypatch):
+    import importlib
+
+    monkeypatch.delenv("VEKGRAM_UPLOAD_STALL_TIMEOUT", raising=False)
+    importlib.reload(save_file_mod)
+    assert save_file_mod.STALL_TIMEOUT == 300
+
+    monkeypatch.setenv("VEKGRAM_UPLOAD_STALL_TIMEOUT", "42")
+    importlib.reload(save_file_mod)
+    assert save_file_mod.STALL_TIMEOUT == 42
+
+    monkeypatch.delenv("VEKGRAM_UPLOAD_STALL_TIMEOUT")
+    importlib.reload(save_file_mod)
+    assert save_file_mod.STALL_TIMEOUT == 300

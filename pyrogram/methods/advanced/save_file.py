@@ -41,7 +41,10 @@ log = logging.getLogger(__name__)
 PART_SIZE = 512 * 1024  # server-side per-part content limit is 512 KiB for BOTH saveFilePart and saveBigFilePart (FILE_PART_TOO_BIG above it)
 POOL_SIZE = 20
 MAX_RETRIES = 16
-STALL_TIMEOUT = 900
+# how long an upload may sit with a full queue and no part completing before it
+# is declared stalled (flood or network throttling); flood waits themselves are
+# handled separately and never count towards this
+STALL_TIMEOUT = int(os.environ.get("VEKGRAM_UPLOAD_STALL_TIMEOUT", 300))
 READ_BUFFER = 4 * 1024 * 1024
 MAX_BATCH = 4 * 1024 * 1024
 PACER_BURST = 16
@@ -292,7 +295,10 @@ class SaveFile:
             _pacer = AdaptiveBucket(
                 rate=rate_limit, ceiling=max(rate_limit, 300), burst=PACER_BURST, step=1.0
             )
-            _paced = is_bot or not is_premium
+            # every tier is paced: the bucket smooths bursts and backs the rate off
+            # on every FLOOD_WAIT, so even the premium ceiling self-regulates instead
+            # of herd-firing into another flood
+            _paced = True
             _stalled_since = 0.0
             _last_reported = -1
 

@@ -786,11 +786,14 @@ class FakeSession:
 
 class ReapableClient:
     reap_media_sessions = pyrogram.Client.reap_media_sessions
+    _reap_session_pool = pyrogram.Client._reap_session_pool
     MEDIA_SESSION_IDLE_TIMEOUT = pyrogram.Client.MEDIA_SESSION_IDLE_TIMEOUT
 
     def __init__(self):
         self.media_session_pools = {}
         self._media_sessions_locks = {}
+        self.cdn_session_pools = {}
+        self._cdn_sessions_locks = {}
         self.media_sessions = {}
         self.sessions = {}
         self._session_locks = {}

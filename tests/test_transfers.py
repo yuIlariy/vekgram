@@ -30,7 +30,7 @@ import pytest
 import pyrogram
 from pyrogram import raw, enums, types, Client, utils
 from pyrogram.crypto import aes
-from pyrogram.errors import CDNFileHashMismatch
+from pyrogram.errors import CDNFileHashMismatch, ServiceUnavailable
 from pyrogram.file_id import FileType, FileId
 from tests.e2e import FakeDC, document, make_client as make_e2e_client
 
@@ -834,8 +834,12 @@ def test_cdn_redirect_carries_its_own_dc_id():
 
 def test_get_file_connects_to_the_redirected_dc():
     source = " ".join(inspect.getsource(pyrogram.Client.get_file).split())
+    pool_source = " ".join(inspect.getsource(pyrogram.Client._get_cdn_session_pool).split())
 
-    assert "self.get_session(r.dc_id, is_media=True, is_cdn=True, temporary=True)" in source
+    # the redirect branch takes its sessions from the per-DC CDN pool, and pool
+    # creation is what dials the CDN dc with its own auth key
+    assert "self._cdn_pool(r.dc_id" in source
+    assert "is_cdn=True, temporary=True" in pool_source
 
 
 class MediaPoolFakeSession:
@@ -1193,3 +1197,189 @@ async def test_save_file_still_refuses_bytes():
 
     with pytest.raises(ValueError, match="Invalid file"):
         await client.save_file(b"payload")
+
+
+# ------------------------------------------------------------- resume
+
+
+class FlakySession(FakeSession):
+    """Answers GetFile from `chunks`, but raises 503 for chosen offsets."""
+
+    def __init__(self, chunks, fail_on_offsets=()):
+        super().__init__(chunks)
+        self.fail_on_offsets = set(fail_on_offsets)
+        self.requested = []
+
+    async def invoke(self, query, **kwargs):
+        self.requested.append(query.offset)
+
+        if query.offset in self.fail_on_offsets:
+            raise ServiceUnavailable(rpc_name="upload.GetFile")
+
+        return await super().invoke(query, **kwargs)
+
+
+async def test_a_failed_download_keeps_a_resumable_temp_file(tmp_path):
+    chunks = [bytes([i]) * CHUNK for i in range(6)]
+    session = FlakySession(chunks, fail_on_offsets={2 * CHUNK, 4 * CHUNK})
+    client = FakeClient(chunks)
+    client.session = session
+
+    with pytest.raises(ServiceUnavailable):
+        await client.handle_download(
+            (file_id(), str(tmp_path), "out.bin", False, 6 * CHUNK, None, ())
+        )
+
+    assert (tmp_path / "out.bin.temp").exists()
+    assert (tmp_path / "out.bin.temp.parts").exists()
+
+
+async def test_a_retried_download_resumes_instead_of_restarting(tmp_path):
+    chunks = [bytes([i]) * CHUNK for i in range(6)]
+    session = FlakySession(chunks, fail_on_offsets={2 * CHUNK, 4 * CHUNK})
+    client = FakeClient(chunks)
+    client.session = session
+
+    with pytest.raises(ServiceUnavailable):
+        await client.handle_download(
+            (file_id(), str(tmp_path), "out.bin", False, 6 * CHUNK, None, ())
+        )
+
+    session.fail_on_offsets = set()
+    session.requested.clear()
+
+    path = await client.handle_download(
+        (file_id(), str(tmp_path), "out.bin", False, 6 * CHUNK, None, ())
+    )
+
+    with open(path, "rb") as handle:
+        assert handle.read() == b"".join(chunks)
+
+    # chunks that landed before the failure were never requested again; the
+    # failed ones (and the first chunk, which is not sidecar-recorded) were
+    assert set(session.requested) == {0, 2 * CHUNK, 4 * CHUNK}
+    assert not (tmp_path / "out.bin.temp").exists()
+    assert not (tmp_path / "out.bin.temp.parts").exists()
+
+
+async def test_a_failed_unknown_size_download_still_cleans_up(tmp_path):
+    session = FlakySession([b"x" * 2048], fail_on_offsets={0})
+    client = FakeClient([])
+    client.session = session
+
+    with pytest.raises(ServiceUnavailable):
+        await client.handle_download(
+            (file_id(), str(tmp_path), "out.bin", False, 0, None, ())
+        )
+
+    assert not (tmp_path / "out.bin.temp").exists()
+
+
+# ------------------------------------------------------- cdn session pool
+
+
+async def test_cdn_sessions_are_pooled_across_downloads():
+    dc = CdnDC(SIZE, SIZE, seed_hashes=True)
+    client = make_e2e_client(dc, sessions=4)
+
+    cdn_sessions = dc.pool(6, client)
+    real_get_session = client.get_session
+    created = []
+
+    async def get_session(*args, **kwargs):
+        if kwargs.get("is_cdn"):
+            created.append(1)
+            return cdn_sessions[(len(created) - 1) % len(cdn_sessions)]
+        return await real_get_session(*args, **kwargs)
+
+    client.get_session = get_session
+
+    async def stop():
+        pass
+
+    for session in await client._get_media_session_pool(2, 4):
+        session.stop = stop
+
+    total = 0
+    async for chunk in client.get_file(document(), SIZE):
+        total += len(chunk)
+
+    assert total == SIZE
+    assert len(created) == min(5, SIZE // CHUNK), "first download builds the pool once"
+
+    total = 0
+    async for chunk in client.get_file(document(), SIZE):
+        total += len(chunk)
+
+    assert total == SIZE
+    assert len(created) == min(5, SIZE // CHUNK), (
+        "the second CDN download must reuse the pooled sessions, not dial new ones"
+    )
+
+
+async def test_idle_cdn_sessions_are_reaped():
+    client = make_e2e_client(FakeDC(SIZE), sessions=2)
+
+    stopped = []
+
+    class IdleSession:
+        def __init__(self):
+            self.results = {}
+            self.last_used = 0.0
+
+        async def stop(self):
+            stopped.append(1)
+
+    client.cdn_session_pools[203] = [IdleSession()]
+
+    assert await client.reap_media_sessions(idle_timeout=10) == 1
+    assert stopped == [1]
+    assert client.cdn_session_pools == {}
+
+
+# ------------------------------------------------------ progress throttle
+
+
+def test_progress_due_reports_every_chunk_for_small_files():
+    from pyrogram.client import progress_due
+
+    last = -1
+    calls = 0
+
+    for sent in range(0, 8 * CHUNK + 1, CHUNK):
+        if progress_due(sent, 8 * CHUNK, last, CHUNK):
+            calls += 1
+            last = sent
+
+    assert calls == 9, "files up to ~100 chunks keep the per-chunk callbacks"
+
+
+def test_progress_due_caps_big_files_at_about_100_callbacks():
+    from pyrogram.client import progress_due
+
+    size = 10000 * CHUNK
+    last = -1
+    calls = 0
+    sent = 0
+
+    while sent <= size:
+        if progress_due(sent, size, last, CHUNK):
+            calls += 1
+            last = sent
+        sent += CHUNK
+
+    assert 100 <= calls <= 105, f"a 10 GiB file should get ~100 callbacks, got {calls}"
+
+
+def test_resolve_download_dir_caches_and_creates(tmp_path):
+    from pyrogram.client import resolve_download_dir, _resolved_download_dirs
+
+    _resolved_download_dirs.clear()
+    target = str(tmp_path / "nested" / "dir")
+
+    first = resolve_download_dir(target)
+    assert first == os.path.abspath(target)
+    assert os.path.isdir(first)
+
+    os.rmdir(first)
+    assert resolve_download_dir(target) == first, "cached: not recreated behind our back"
