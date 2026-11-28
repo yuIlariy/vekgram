@@ -154,6 +154,7 @@ class Session:
         self._flood_warned = False
         self._backoff_until = 0.0
         self._backoff_gate = asyncio.Lock()
+        self._backoff_warned = False
         self._invoke_semaphore = (
             asyncio.Semaphore(Session.MAX_INFLIGHT_MEDIA) if is_media else None
         )
@@ -369,6 +370,7 @@ class Session:
         self._flood_until = 0.0
         self._flood_warned = False
         self._backoff_until = 0.0
+        self._backoff_warned = False
 
         if self.connection:
             await self.connection.close()
@@ -479,11 +481,6 @@ class Session:
         log.debug("Received: %s", message)
 
         for msg in messages:
-            if msg.seq_no % 2 != 0:
-                async with self._handler_lock:
-                    if msg.msg_id not in self.pending_acks:
-                        self.pending_acks.add(msg.msg_id)
-
             is_bad_notification = isinstance(
                 msg.body, (raw.types.BadMsgNotification, raw.types.BadServerSalt)
             )
@@ -493,7 +490,12 @@ class Session:
 
             rejected = is_bad_notification and msg.body.error_code in (16, 17)
 
+            # one lock section per message instead of two: the ack bookkeeping
+            # rides along with the replay-window bookkeeping
             async with self._handler_lock:
+                if msg.seq_no % 2 != 0 and msg.msg_id not in self.pending_acks:
+                    self.pending_acks.add(msg.msg_id)
+
                 if rejected or not self.stored_msg_ids:
                     MsgId.sync(msg.msg_id, rejected)
 
@@ -712,6 +714,19 @@ class Session:
             if self._stopping:
                 continue
 
+            if len(packet) <= Session.INLINE_CRYPTO_MAX:
+                # small packets (updates, acks, pongs) decrypt and parse in
+                # microseconds; spawning a task per packet is pure churn at
+                # update rates, so only big (media) packets take the
+                # semaphore + task path
+                try:
+                    await self.handle_packet(packet)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception("Error handling packet")
+                continue
+
             await self._packet_semaphore.acquire()
 
             if self._stopping:
@@ -874,12 +889,24 @@ class Session:
             query_name = ".".join(inner_query.QUALNAME.split(".")[1:])
 
             try:
-                return await self.send(query, timeout=timeout)
+                result = await self.send(query, timeout=timeout)
+                # a success ends any backoff episode: the next failure is a new one
+                self._backoff_warned = False
+                return result
             except (FloodWait, FloodPremiumWait) as e:
                 amount = e.value
 
                 if amount > sleep_threshold >= 0:
                     raise
+
+                if (
+                    isinstance(e, FloodPremiumWait)
+                    and not getattr(getattr(self.client, "me", None), "is_premium", False)
+                ):
+                    # a premium-only limit is not lifted by waiting on a
+                    # non-premium account: cap the sleep instead of parking
+                    # the request for the whole premium wait
+                    amount = min(amount, 30)
 
                 if sleep_threshold >= 0 and slept + amount > flood_budget:
                     raise
@@ -918,20 +945,10 @@ class Session:
 
                 attempt += 1
 
-                (log.warning if retries < 2 else log.debug)(
-                    '[%s] Retrying "%s" (attempt %s/%s) due to: %s',
-                    self.client.name, query_name,
-                    Session.MAX_RETRIES - retries, Session.MAX_RETRIES,
-                    str(e) or repr(e)
-                )
-
                 if isinstance(e, ConnectionResetError):
                     # a reset connection re-fires every in-flight request at
                     # once; stagger them through the same backoff gate
-                    async with self._backoff_gate:
-                        self._backoff_until = max(self._backoff_until, time.monotonic() + 0.1)
-                        wait = self._backoff_until - time.monotonic()
-                    await asyncio.sleep(wait + flood_wait_jitter(0.1))
+                    backoff = 0.1
                 elif isinstance(e, RPCError) or (
                     isinstance(e, TimeoutError)
                     and time.monotonic() - self.last_packet_received < self.WAIT_TIMEOUT
@@ -942,11 +959,25 @@ class Session:
                     # retry time for the whole session and each waiter adds its
                     # own jitter on top.
                     backoff = min(2 ** (attempt - 1), 30)
-                    async with self._backoff_gate:
-                        self._backoff_until = max(self._backoff_until, time.monotonic() + backoff)
-                        wait = self._backoff_until - time.monotonic()
-                    await asyncio.sleep(wait + flood_wait_jitter(backoff))
                 else:
                     await self.restart()
+                    continue
+
+                # one warning per backoff episode, not per retrying waiter;
+                # when the retries run out the error itself propagates
+                async with self._backoff_gate:
+                    self._backoff_until = max(self._backoff_until, time.monotonic() + backoff)
+                    wait = self._backoff_until - time.monotonic()
+                    warn = not self._backoff_warned
+                    self._backoff_warned = True
+
+                (log.warning if warn else log.debug)(
+                    '[%s] Retrying "%s" (attempt %s/%s) due to: %s',
+                    self.client.name, query_name,
+                    Session.MAX_RETRIES - retries, Session.MAX_RETRIES,
+                    str(e) or repr(e)
+                )
+
+                await asyncio.sleep(wait + flood_wait_jitter(backoff))
 
         raise TimeoutError("Exceeded maximum number of retries")

@@ -18,6 +18,7 @@
 
 from typing import Union, BinaryIO, Optional
 
+import asyncio
 import pyrogram
 from pyrogram import raw
 
@@ -75,11 +76,15 @@ class SetProfilePhoto:
         if photo is None and video is None:
             raise ValueError("Either photo or video must be given")
 
+        photo_file, video_file = await asyncio.gather(
+            self.save_file(photo), self.save_file(video)
+        )
+
         return bool(
             await self.invoke(
                 raw.functions.photos.UploadProfilePhoto(
-                    file=await self.save_file(photo),
-                    video=await self.save_file(video),
+                    file=photo_file,
+                    video=video_file,
                     fallback=is_public
                 )
             )
@@ -143,12 +148,16 @@ class SetBotProfilePhoto:
                 )
             )
 
+        photo_file, video_file = await asyncio.gather(
+            self.save_file(photo), self.save_file(video)
+        )
+
         return bool(
             await self.invoke(
                 raw.functions.photos.UploadProfilePhoto(
                     bot=bot,
-                    file=await self.save_file(photo),
-                    video=await self.save_file(video)
+                    file=photo_file,
+                    video=video_file
                 )
             )
         )

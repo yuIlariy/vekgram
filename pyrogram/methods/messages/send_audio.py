@@ -16,6 +16,7 @@
 #  You should have received a copy of the GNU Lesser General Public License
 #  along with Pyrogram.  If not, see <http://www.gnu.org/licenses/>.
 
+import asyncio
 import os
 import re
 from datetime import datetime
@@ -293,8 +294,10 @@ class SendAudio:
         try:
             if isinstance(audio, str):
                 if os.path.isfile(audio):
-                    thumb = await self.save_file(thumb)
-                    file = await self.save_file(audio, progress=progress, progress_args=progress_args)
+                    thumb, file = await asyncio.gather(
+                        self.save_file(thumb),
+                        self.save_file(audio, progress=progress, progress_args=progress_args),
+                    )
                     media = raw.types.InputMediaUploadedDocument(
                         mime_type=self.guess_mime_type(audio) or "audio/mpeg",
                         file=file,
@@ -319,8 +322,10 @@ class SendAudio:
                 else:
                     media = utils.get_input_media_from_file_id(audio, FileType.AUDIO, ttl_seconds=ttl_seconds, has_spoiler=has_spoiler)
             else:
-                thumb = await self.save_file(thumb)
-                file = await self.save_file(audio, progress=progress, progress_args=progress_args)
+                thumb, file = await asyncio.gather(
+                    self.save_file(thumb),
+                    self.save_file(audio, progress=progress, progress_args=progress_args),
+                )
                 media = raw.types.InputMediaUploadedDocument(
                     mime_type=self.guess_mime_type(
                         utils.get_file_name(audio, file_name=file_name, fallback="audio.mp3")

@@ -16,6 +16,7 @@
 #  You should have received a copy of the GNU Lesser General Public License
 #  along with Pyrogram.  If not, see <http://www.gnu.org/licenses/>.
 
+import asyncio
 import io
 import os
 import re
@@ -360,8 +361,10 @@ class SendVideo:
         try:
             if isinstance(video, str):
                 if os.path.isfile(video):
-                    thumb = await self.save_file(thumb)
-                    file = await self.save_file(video, progress=progress, progress_args=progress_args)
+                    thumb, file = await asyncio.gather(
+                        self.save_file(thumb),
+                        self.save_file(video, progress=progress, progress_args=progress_args),
+                    )
 
                     media = raw.types.InputMediaUploadedDocument(
                         mime_type=self.guess_mime_type(video) or "video/mp4",
@@ -399,8 +402,10 @@ class SendVideo:
                         video_start_timestamp=video_start_timestamp
                     )
             else:
-                thumb = await self.save_file(thumb)
-                file = await self.save_file(video, progress=progress, progress_args=progress_args)
+                thumb, file = await asyncio.gather(
+                    self.save_file(thumb),
+                    self.save_file(video, progress=progress, progress_args=progress_args),
+                )
 
                 media = raw.types.InputMediaUploadedDocument(
                     mime_type=self.guess_mime_type(

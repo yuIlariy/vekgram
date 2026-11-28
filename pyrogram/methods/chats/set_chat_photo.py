@@ -16,6 +16,7 @@
 #  You should have received a copy of the GNU Lesser General Public License
 #  along with Pyrogram.  If not, see <http://www.gnu.org/licenses/>.
 
+import asyncio
 import os
 from typing import Union, BinaryIO, Optional
 
@@ -86,18 +87,24 @@ class SetChatPhoto:
 
         if isinstance(photo, str):
             if os.path.isfile(photo):
+                photo_file, video_file = await asyncio.gather(
+                    self.save_file(photo), self.save_file(video)
+                )
                 photo = raw.types.InputChatUploadedPhoto(
-                    file=await self.save_file(photo),
-                    video=await self.save_file(video),
+                    file=photo_file,
+                    video=video_file,
                     video_start_ts=video_start_ts,
                 )
             else:
                 photo = utils.get_input_media_from_file_id(photo, FileType.PHOTO)
                 photo = raw.types.InputChatPhoto(id=photo.id)
         else:
+            photo_file, video_file = await asyncio.gather(
+                self.save_file(photo), self.save_file(video)
+            )
             photo = raw.types.InputChatUploadedPhoto(
-                file=await self.save_file(photo),
-                video=await self.save_file(video),
+                file=photo_file,
+                video=video_file,
                 video_start_ts=video_start_ts,
             )
 

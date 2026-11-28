@@ -48,6 +48,10 @@ from .web_proxy_carrier import WebCarrierError, WebProxyCarrier
 
 log = logging.getLogger(__name__)
 
+# asyncio.timeout (3.11+) cancels the read with a timer handle instead of the
+# extra task asyncio.wait_for spawns per call
+_HAS_ASYNCIO_TIMEOUT = hasattr(asyncio, "timeout")
+
 
 # The first four bytes an obfuscated2 nonce must not open with, read off TDLib's
 #  own loop. The two repeated bytes are framing tags and `16 03 01 02` is a TLS
@@ -526,11 +530,15 @@ class TCP:
 
         while received < length:
             try:
-                chunk = await asyncio.wait_for(
-                    self.reader.read(length - received),
-                    TCP.TIMEOUT
-                )
-            except asyncio.TimeoutError:
+                if _HAS_ASYNCIO_TIMEOUT:
+                    async with asyncio.timeout(TCP.TIMEOUT):
+                        chunk = await self.reader.read(length - received)
+                else:
+                    chunk = await asyncio.wait_for(
+                        self.reader.read(length - received),
+                        TCP.TIMEOUT
+                    )
+            except (TimeoutError, asyncio.TimeoutError):
                 if received or self.mid_message:
                     raise OSError("Connection desynchronised mid-message")
 

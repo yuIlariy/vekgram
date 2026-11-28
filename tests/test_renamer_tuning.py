@@ -338,3 +338,91 @@ async def test_cdn_flood_waits_are_gated_and_staggered(monkeypatch, caplog):
     assert cdn_warnings == 1, (
         f"3 flooded CDN workers must produce one warning per episode:\n{caplog.text}"
     )
+
+
+# ------------------------------------------------- dispatcher snapshot
+
+
+async def test_handler_group_edits_swap_the_lock_free_snapshot():
+    from pyrogram.handlers import MessageHandler
+
+    d = Dispatcher(SimpleNamespace())
+    handler = MessageHandler(lambda c, m: None, None)
+
+    assert d._groups_snapshot == ()
+
+    d.add_handler(handler, 0)
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+    assert d._groups_snapshot == ((0, [handler]),), (
+        "workers must see the new handler through the snapshot, no lock needed"
+    )
+
+    d.remove_handler(handler, 0)
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+    assert d._groups_snapshot == ()
+
+
+async def test_gap_recovery_runs_once_after_a_dropped_updates_episode():
+    calls = []
+
+    async def recover():
+        calls.append(1)
+
+    client = SimpleNamespace(
+        loop=asyncio.get_running_loop(), recover_gaps=recover, skip_updates=False
+    )
+    d = Dispatcher(client)
+    d.updates_queue = asyncio.Queue(maxsize=1)
+    d.handler_worker_tasks = [object()]
+    d.starting = True
+    d.ENQUEUE_TIMEOUT = 0.05
+
+    d.updates_queue.put_nowait(("filler", {}, {}))
+    assert await d.enqueue_update("lost", {}, {}) is False
+    assert d.dropped_updates == 1 and d._drops_pending
+
+    # the queue drains -> the next successful enqueue ends the episode
+    d.updates_queue.get_nowait()
+    assert await d.enqueue_update("ok", {}, {}) is True
+
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+    assert calls == [1], f"recover_gaps must run exactly once after the episode: {calls}"
+    assert not d._drops_pending
+
+
+async def test_no_gap_recovery_when_nothing_was_dropped():
+    calls = []
+
+    async def recover():
+        calls.append(1)
+
+    client = SimpleNamespace(
+        loop=asyncio.get_running_loop(), recover_gaps=recover, skip_updates=False
+    )
+    d = Dispatcher(client)
+
+    assert await d.enqueue_update("fine", {}, {}) is True
+
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+    assert calls == []
+
+
+def test_fast_extra_bundles_warpcrypto_and_uvloop():
+    # plain text, not tomllib: the suite also runs on 3.10
+    import re
+
+    text = open("pyproject.toml", encoding="utf-8").read()
+    fast_block = re.search(r'^fast = \[(.*?)^\]', text, re.M | re.S).group(1)
+
+    assert '"warpcrypto' in fast_block
+    assert '"uvloop' in fast_block
+    deps = re.search(r'^dependencies = \[(.*?)^\]', text, re.M | re.S).group(1)
+    assert '"warpcrypto' in deps, "warpcrypto must stay a core dependency"
