@@ -8,8 +8,11 @@
 [![Python](https://img.shields.io/pypi/pyversions/vekgram)](https://pypi.org/project/vekgram/)
 [![Downloads](https://img.shields.io/pypi/dm/vekgram)](https://pypi.org/project/vekgram/)
 [![License](https://img.shields.io/github/license/yuIlariy/vekgram)](https://github.com/yuIlariy/vekgram/blob/vek/COPYING.lesser)
+[![Documentation](https://img.shields.io/badge/docs-yuilariy.github.io%2Fvekgram-blue)](https://yuilariy.github.io/vekgram/)
 
 **Elegant, modern and asynchronous Telegram MTProto API framework in Python for users and bots**
+
+Full documentation: [yuilariy.github.io/vekgram](https://yuilariy.github.io/vekgram/)
 
 </div>
 
