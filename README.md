@@ -79,7 +79,7 @@ Or in `requirements.txt`:
 vekgram[fast]
 ```
 
-Requires Python 3.10+. `vekgram[fast]` additionally pulls in [uvloop](https://github.com/MagicStack/uvloop) on Linux and macOS (CPython); call `uvloop.install()` yourself to use it (see the Speedups guide). Because `warpcrypto` is a core dependency, `vekgram[fast]` automatically installs **both uvloop and warpcrypto** — the same way `wzgram[fast]` did:
+Requires Python 3.10+. `vekgram[fast]` additionally pulls in [uvloop](https://github.com/MagicStack/uvloop) on Linux and macOS (CPython); call `uvloop.install()` yourself to use it (see the [Speedups guide](https://yuilariy.github.io/vekgram/topics/speedups/)). Because `warpcrypto` is a core dependency, `vekgram[fast]` automatically installs **both uvloop and warpcrypto** — the same way `wzgram[fast]` did:
 
 ```bash
 pip install "vekgram[fast]"
