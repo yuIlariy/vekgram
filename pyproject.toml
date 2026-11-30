@@ -53,7 +53,7 @@ keywords = [
 
 [project.urls]
 Homepage = "https://github.com/yuIlariy/vekgram"
-Documentation = "https://yuilariy.github.io/vekgram"
+Documentation = "https://vekgram.com"
 Source = "https://github.com/yuIlariy/vekgram"
 Issues = "https://github.com/yuIlariy/vekgram/issues"
 
