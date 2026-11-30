@@ -27,7 +27,7 @@ from pyrogram.storage.caching import PeerRowCache, SessionAttrCache
 from pyrogram.storage.hybrid_storage import PEER_WRITE, SESSION_WRITE
 from pyrogram.storage.memory_storage import MemoryStorage
 from pyrogram.storage.sqlite_storage import PROD
-from pyrogram.storage.storage import WZ_PREFIX
+from pyrogram.storage.storage import VK_PREFIX, WZ_PREFIX
 from pyrogram.utils import ainput
 
 
@@ -187,7 +187,8 @@ class TestMemoryStorage:
         s = await storage.export_session_string()
         assert isinstance(s, str)
         assert len(s) == 438
-        assert s.startswith("WZ_")
+        assert s.startswith("VK_")
+        assert not s.startswith("WZ_")
 
         await storage.close()
 
@@ -424,12 +425,13 @@ class TestSessionStringDecoding:
     """
 
     @pytest.mark.parametrize("kind", ["v2_crc", "v2", "legacy_267", "legacy_271"])
-    @pytest.mark.parametrize("wrap", ["bare", "prefixed", "stray_character"])
+    @pytest.mark.parametrize("wrap", ["bare", "vk_prefixed", "wz_legacy_prefixed", "stray_character"])
     def test_every_exported_format_decodes(self, kind, wrap):
         body = session_string(kind)
         candidate = {
             "bare": body,
-            "prefixed": WZ_PREFIX + body,
+            "vk_prefixed": VK_PREFIX + body,
+            "wz_legacy_prefixed": WZ_PREFIX + body,
             "stray_character": body[:40] + NEWLINE + body[40:],
         }[wrap]
 
@@ -437,7 +439,42 @@ class TestSessionStringDecoding:
 
     def test_a_truncated_string_is_still_refused(self):
         with pytest.raises(ValueError, match="corrupted"):
+            Storage._decode_session_string(VK_PREFIX + session_string("v2_crc")[:-8])
+
+        with pytest.raises(ValueError, match="corrupted"):
             Storage._decode_session_string(WZ_PREFIX + session_string("v2_crc")[:-8])
+
+    async def test_exported_strings_round_trip_through_load(self):
+        storage = MemoryStorage(":memory:")
+        await storage.open()
+        await storage.dc_id(2)
+        await storage.api_id(12345)
+        await storage.test_mode(False)
+        await storage.auth_key(b"\x22" * 256)
+        await storage.user_id(USER_ID)
+        await storage.is_bot(True)
+        await storage.date(0)
+        await storage.server_address("149.154.167.51")
+        await storage.port(443)
+
+        s = await storage.export_session_string()
+        assert s.startswith(VK_PREFIX) and not s.startswith(WZ_PREFIX)
+
+        fresh = MemoryStorage(":memory:")
+        await fresh.open()
+        await fresh.load_session_string(s)
+
+        assert await fresh.dc_id() == 2
+        assert await fresh.auth_key() == b"\x22" * 256
+        assert await fresh.user_id() == USER_ID
+        assert await fresh.is_bot() is True
+
+        # a WZ_-prefixed string from an earlier version loads the same way
+        await fresh.load_session_string(WZ_PREFIX + s[len(VK_PREFIX):])
+        assert await fresh.user_id() == USER_ID
+
+        await storage.close()
+        await fresh.close()
 
     def test_a_repair_is_only_trusted_when_a_checksum_confirms_it(self):
         """Repair guesses characters, so only the CRC can vouch for the result.

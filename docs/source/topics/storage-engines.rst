@@ -90,9 +90,9 @@ login using the same session; the storage used will still be in-memory:
 Session strings are useful when you want to run authorized vekgram clients on platforms whose ephemeral filesystems
 make a file-based storage engine impractical.
 
-vekgram's strings start with ``WZ_`` and carry a CRC32, so a string mangled in transit is
-told apart from one that is merely in an older format, and every format vekgram has ever
-exported still decodes. :doc:`/features/session-strings` covers the format, the repair pass
+vekgram's strings start with ``VK_`` (legacy ``WZ_`` strings still decode) and carry a CRC32,
+so a string mangled in transit is told apart from one that is merely in an older format, and
+every format vekgram has ever exported still decodes. :doc:`/features/session-strings` covers the format, the repair pass
 and what a string is safe to be stored in.
 
 .. warning::

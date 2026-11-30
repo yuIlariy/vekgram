@@ -21,7 +21,8 @@ Exporting
     async with Client("my_account", api_id, api_hash) as app:
         print(await app.export_session_string())
 
-The result starts with ``WZ_``. Using it back is a constructor argument:
+The result starts with ``VK_`` (strings exported by earlier versions started with
+``WZ_`` and still decode). Using it back is a constructor argument:
 
 .. code-block:: python
 
@@ -65,8 +66,8 @@ two, from the alphabet. A repaired string is only ever accepted when the CRC vou
 Without that rule the auth key handed back would be assembled from a guess, which is worse
 than an error.
 
-The ``WZ_`` prefix is stripped whatever the string is wrapped in, and characters outside the
-alphabet are dropped before decoding — so a stray newline is not corruption.
+The ``VK_`` prefix is stripped whatever the string is wrapped in (the legacy ``WZ_``
+prefix too), and characters outside the alphabet are dropped before decoding — so a stray newline is not corruption.
 
 Gotchas
 -------

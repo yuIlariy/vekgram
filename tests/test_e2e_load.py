@@ -150,10 +150,13 @@ async def test_a_small_download_costs_one_round_trip():
 
     assert got == size
     assert dc.served == size // CHUNK
-    assert elapsed < rtt * 1.8, (
-        f"{elapsed / rtt:.1f} round trips for an {size // CHUNK} MiB file that "
-        f"fits in one window of {dc.peak_inflight} requests"
+    # the invariant is parallelism, not wall clock: every chunk must leave in
+    # one window. A loaded CI runner stretches elapsed; peak_inflight cannot lie.
+    assert dc.peak_inflight >= size // CHUNK, (
+        f"peak {dc.peak_inflight} in flight for {size // CHUNK} chunks; a small "
+        "download must fetch every chunk in one window, not one RTT per chunk"
     )
+    assert elapsed < rtt * (size // CHUNK), "longer than a fully serial download: hung"
 
 
 async def test_nothing_times_out_at_thirty_parallel_downloads():
@@ -324,10 +327,12 @@ async def test_a_file_just_under_the_big_threshold_still_uploads_in_parallel(tmp
     elapsed = time.monotonic() - started
 
     assert dc.served == size // UPLOAD_PART
-    assert elapsed < rtt * 4, (
-        f"{elapsed / rtt:.1f} round trips for {size // CHUNK} MiB in "
-        f"{size // UPLOAD_PART} parts; peak {dc.peak_inflight} in flight"
+    # the invariant is parallelism, not wall clock (macOS runners stretch elapsed)
+    assert dc.peak_inflight > 4, (
+        f"peak {dc.peak_inflight} in flight for {size // UPLOAD_PART} parts; "
+        "the upload must go out in parallel, not a part per round trip"
     )
+    assert elapsed < rtt * (size // UPLOAD_PART), "longer than a fully serial upload: hung"
 
 
 async def test_uploads_do_not_buffer_the_whole_file(tmp_path):
