@@ -380,3 +380,16 @@ def test_the_library_itself_still_imports_pyrogram():
         assert "from pyrogram import" in body, (
             f"{template.name} generates library code and must emit pyrogram imports"
         )
+
+
+def test_the_readme_links_the_vekgram_com_documentation_site():
+    """The docs live at vekgram.com; no github.io URLs may sneak back in."""
+
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+
+    assert "yuilariy.github.io" not in readme, (
+        "the README must not link the old GitHub Pages URL; docs are at vekgram.com"
+    )
+    assert "https://vekgram.com/" in readme, (
+        "the README must link the documentation site https://vekgram.com/"
+    )
