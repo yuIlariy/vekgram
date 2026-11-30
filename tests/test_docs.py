@@ -393,3 +393,19 @@ def test_the_readme_links_the_vekgram_com_documentation_site():
     assert "https://vekgram.com/" in readme, (
         "the README must link the documentation site https://vekgram.com/"
     )
+
+
+def test_contributors_lists_only_vekgram_contributors():
+    """__contributors__ credits vekgram itself, not the wzgram base's contributors."""
+
+    import pyrogram
+
+    contributors = pyrogram.__contributors__
+
+    assert any("yuIlariy" in c for c in contributors)
+    assert any("yuxpes" in c for c in contributors), (
+        "Yiddi (yuxpes) contributed to vekgram (PR #30, docs URL) and must be listed"
+    )
+    assert not any("SilentDemonSD" in c for c in contributors), (
+        "SilentDemonSD contributed to wzgram, not to vekgram; he does not belong here"
+    )
