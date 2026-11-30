@@ -28,7 +28,11 @@ log = logging.getLogger(__name__)
 
 SESSION_STRING_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 SESSION_STRING_DECODE = {c: i for i, c in enumerate(SESSION_STRING_ALPHABET)}
+# Exported session strings start with VK_. The old WZ_ prefix is still accepted
+# when decoding, so session strings exported by earlier versions keep working.
+VK_PREFIX = "VK_"
 WZ_PREFIX = "WZ_"
+LEGACY_PREFIXES = (WZ_PREFIX,)
 
 TEST = {
     1: "149.154.175.10",
@@ -248,8 +252,13 @@ class Storage(ABC):
 
     @staticmethod
     def _strip_prefix(s: str) -> Tuple[str, bool]:
-        if s.startswith(WZ_PREFIX):
-            return s[len(WZ_PREFIX):], True
+        if s.startswith(VK_PREFIX):
+            return s[len(VK_PREFIX):], True
+
+        for legacy in LEGACY_PREFIXES:
+            if s.startswith(legacy):
+                return s[len(legacy):], True
+
         return s, False
 
     @staticmethod
@@ -433,4 +442,4 @@ class Storage(ABC):
         )
 
         crc = struct.pack("<I", zlib.crc32(packed))
-        return WZ_PREFIX + Storage._encode(packed + crc)
+        return VK_PREFIX + Storage._encode(packed + crc)
