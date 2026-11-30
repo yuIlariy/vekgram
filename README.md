@@ -8,11 +8,11 @@
 [![Python](https://img.shields.io/pypi/pyversions/vekgram)](https://pypi.org/project/vekgram/)
 [![Downloads](https://img.shields.io/pypi/dm/vekgram)](https://pypi.org/project/vekgram/)
 [![License](https://img.shields.io/github/license/yuIlariy/vekgram)](https://github.com/yuIlariy/vekgram/blob/vek/COPYING.lesser)
-[![Documentation](https://img.shields.io/badge/docs-yuilariy.github.io%2Fvekgram-blue)](https://yuilariy.github.io/vekgram/)
+[![Documentation](https://img.shields.io/badge/docs-yuilariy.github.io%2Fvekgram-blue)](https://vekgram.com/)
 
 **Elegant, modern and asynchronous Telegram MTProto API framework in Python for users and bots**
 
-Full documentation: [yuilariy.github.io/vekgram](https://yuilariy.github.io/vekgram/)
+Full documentation: [vekgram.com](https://vekgram.com/)
 
 </div>
 
@@ -42,7 +42,7 @@ app.run()
 - **Type-hinted** — Every type and method is annotated for excellent editor support.
 - **Fast** — Boosted by [WarpCrypto](https://github.com/rjriajul/WarpCrypto), a high-performance cryptography library written in Rust. `warpcrypto` is a core dependency, so it is always installed with vekgram.
 - **Powerful** — Full access to Telegram's API for any official client action and more.
-- **Tuned for bots that move files** — priority download queue (small files jump ahead), split upload/download concurrency budgets, staggered flood-wait retries, slower keepalives on media sessions, and a default rate limiter for bots. All tunable via `VEKGRAM_*` environment variables (see [performance docs](https://yuilariy.github.io/vekgram/features/performance/)).
+- **Tuned for bots that move files** — priority download queue (small files jump ahead), split upload/download concurrency budgets, staggered flood-wait retries, slower keepalives on media sessions, and a default rate limiter for bots. All tunable via `VEKGRAM_*` environment variables (see [performance docs](https://vekgram.com/features/performance/)).
 
 ### Example with Inline Keyboard
 
@@ -82,7 +82,7 @@ Or in `requirements.txt`:
 vekgram[fast]
 ```
 
-Requires Python 3.10+. `vekgram[fast]` additionally pulls in [uvloop](https://github.com/MagicStack/uvloop) on Linux and macOS (CPython); call `uvloop.install()` yourself to use it (see the [Speedups guide](https://yuilariy.github.io/vekgram/topics/speedups/)). Because `warpcrypto` is a core dependency, `vekgram[fast]` automatically installs **both uvloop and warpcrypto** — the same way `wzgram[fast]` did:
+Requires Python 3.10+. `vekgram[fast]` additionally pulls in [uvloop](https://github.com/MagicStack/uvloop) on Linux and macOS (CPython); call `uvloop.install()` yourself to use it (see the [Speedups guide](https://vekgram.com/topics/speedups/)). Because `warpcrypto` is a core dependency, `vekgram[fast]` automatically installs **both uvloop and warpcrypto** — the same way `wzgram[fast]` did:
 
 ```bash
 pip install "vekgram[fast]"
