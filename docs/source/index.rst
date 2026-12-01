@@ -43,6 +43,7 @@ New here? :doc:`intro/install` then :doc:`intro/quickstart`.
 
     intro/install
     intro/quickstart
+    topics/migration
 
 .. toctree::
     :maxdepth: 2
