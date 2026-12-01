@@ -395,6 +395,31 @@ def test_the_readme_links_the_vekgram_com_documentation_site():
     )
 
 
+def test_the_readme_links_existing_doc_pages():
+    """Every vekgram.com/<page>/ URL in the README must name a real docs page."""
+
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    docs = ROOT / "docs" / "source"
+
+    for match in re.findall(r"https://vekgram\.com/([a-z0-9\-/]*)/", readme):
+        page = docs / (match.strip("/") + ".rst") if match else docs / "index.rst"
+        assert page.exists(), f"README links https://vekgram.com/{match}/ but {page} does not exist"
+
+
+def test_the_landing_page_card_links_point_at_real_pages():
+    """The index.rst landing cards link dirhtml pages; each must exist as a source page."""
+
+    index = (ROOT / "docs" / "source" / "index.rst").read_text(encoding="utf-8")
+    docs = ROOT / "docs" / "source"
+
+    hrefs = re.findall(r'<a class="vg-card" href="([a-z0-9\-/]+)/"', index)
+    assert len(hrefs) >= 6, "the landing page should render at least six cards"
+
+    for href in hrefs:
+        page = docs / (href.strip("/") + ".rst")
+        assert page.exists(), f"landing card links {href}/ but {page} does not exist"
+
+
 def test_contributors_lists_only_vekgram_contributors():
     """__contributors__ credits vekgram itself, not the wzgram base's contributors."""
 
