@@ -394,7 +394,9 @@ async def test_a_bot_download_sustains_double_the_old_rate(tmp_path):
     # bot default is now 64 rps x 1 MiB: a 256 MiB file takes ~4 s. The old
     # 32 rps default needed ~8 s, so this bound fails on the old tier.
     size = 256 * CHUNK
-    dc = FakeDC(size, step=FAST)
+    # step=0: no link latency, so the pacer rate is the only timer and the
+    # elapsed bound measures the tier itself (wall-clock-safe on all OSes)
+    dc = FakeDC(size, step=0.0)
     client = make_client(dc, bot=True)
 
     started = time.monotonic()
@@ -412,7 +414,7 @@ async def test_a_bot_upload_sustains_double_the_old_rate(tmp_path):
     # bot default is now 128 parts/s x 512 KiB (~64 MiB/s): 256 parts take ~2 s.
     # The old 64 parts/s needed ~4 s.
     size = 128 * CHUNK
-    dc = FakeDC(size, step=FAST)
+    dc = FakeDC(size, step=0.0)  # pacer-only timing, see the download test
     client = make_client(dc, bot=True)
     await client.storage.open()
     path = tmp_path / "up.bin"
