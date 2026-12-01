@@ -19,8 +19,8 @@
 from typing import Union, Optional
 
 import pyrogram
-from pyrogram import raw
-from pyrogram.errors import UnknownError
+from pyrogram import raw, types
+from pyrogram.errors.exceptions.service_unavailable_503 import Timeout as ServiceUnavailableTimeout
 
 
 class GetInlineBotResults:
@@ -58,21 +58,22 @@ class GetInlineBotResults:
                 Useful for location-based results only.
 
         Returns:
-            :obj:`BotResults <pyrogram.raw.types.messages.BotResults>`: On Success.
+            :obj:`~pyrogram.types.BotResults`: On success.
 
         Raises:
-            TimeoutError: In case the bot fails to answer within 10 seconds.
+            TimeoutError: In case the bot fails to answer within 10 seconds
+                (the server answers with a ``-503 Timeout`` RPC error, which is
+                mapped to :obj:`~pyrogram.errors.Timeout` by the error DB and
+                re-raised here as a builtin :obj:`TimeoutError`).
 
         Example:
             .. code-block:: python
 
                 results = await app.get_inline_bot_results("pyrogrambot")
-                print(results)
+                print(results.results)
         """
-        # TODO: Parse the raw response into a proper types.BotResults object instead of returning raw
-
         try:
-            return await self.invoke(
+            r = await self.invoke(
                 raw.functions.messages.GetInlineBotResults(
                     bot=await self.resolve_peer(bot),
                     peer=raw.types.InputPeerSelf(),
@@ -84,9 +85,7 @@ class GetInlineBotResults:
                     ) if (latitude is not None and longitude is not None) else None
                 )
             )
-        except UnknownError as e:
-            # TODO: Add this -503 Timeout error into the Error DB
-            if e.value.error_code == -503 and e.value.error_message == "Timeout":
-                raise TimeoutError("The inline bot didn't answer in time") from None
-            else:
-                raise e
+        except ServiceUnavailableTimeout:
+            raise TimeoutError("The inline bot didn't answer in time") from None
+
+        return await types.BotResults._parse(self, r)

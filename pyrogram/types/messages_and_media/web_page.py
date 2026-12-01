@@ -25,8 +25,14 @@ from ..object import Object
 
 
 class WebPage(Object):
-    # TODO: Add cached_page when a parsed Page type exists (Photo._parse has no hash)
     """A webpage preview
+
+    .. note::
+
+        The full cached page is not parsed into a dedicated type (a raw
+        ``Page`` is a whole PageBlock tree); it stays reachable through
+        ``raw.webpage.cached_page``.
+
 
     Parameters:
         id (``str``):

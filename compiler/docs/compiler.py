@@ -1056,6 +1056,7 @@ def pyrogram_api():
             LoginUrl
             ForceReply
             CallbackQuery
+            BotResults
             WidgetQuery
             SharedWidgetQuery
             WidgetQueryType
