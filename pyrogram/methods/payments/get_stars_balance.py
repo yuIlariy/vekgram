@@ -26,6 +26,13 @@ class GetStarsBalance:
     async def get_stars_balance(
         self: "pyrogram.Client",
         chat_id: Optional[Union[int, str]] = None,
+        inbound: Optional[bool] = None,
+        outbound: Optional[bool] = None,
+        ascending: Optional[bool] = None,
+        ton: Optional[bool] = None,
+        subscription_id: Optional[str] = None,
+        offset: Optional[str] = None,
+        limit: int = 0,
     ) -> float:
         """Get the current Telegram Stars balance of the current account.
 
@@ -35,6 +42,27 @@ class GetStarsBalance:
             chat_id (``int`` | ``str``, *optional*):
                 Unique identifier (int) or username (str) of the target chat.
                 For your personal cloud (Saved Messages) you can simply use "me" or "self".
+
+            inbound (``bool``, *optional*):
+                Pass True to get only incoming transactions.
+
+            outbound (``bool``, *optional*):
+                Pass True to get only outgoing transactions.
+
+            ascending (``bool``, *optional*):
+                Pass True to get transactions in ascending order (oldest first).
+
+            ton (``bool``, *optional*):
+                Pass True to get the TON wallet balance instead of Stars.
+
+            subscription_id (``str``, *optional*):
+                Pass a subscription ID to get only transactions for that subscription.
+
+            offset (``str``, *optional*):
+                Offset of the first transaction to return, as returned by a previous call.
+
+            limit (``int``, *optional*):
+                Maximum number of transactions to fetch. Pass 0 (default) to only read the balance.
 
         Returns:
             ``float``: On success, the current stars balance is returned.
@@ -55,9 +83,14 @@ class GetStarsBalance:
 
         r = await self.invoke(
             raw.functions.payments.GetStarsTransactions(
+                inbound=inbound,
+                outbound=outbound,
+                ascending=ascending,
+                ton=ton,
+                subscription_id=subscription_id or "",
                 peer=peer,
-                offset="",
-                limit=0
+                offset=offset or "",
+                limit=limit
             )
         )
 

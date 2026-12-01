@@ -12,6 +12,18 @@ botapi:
     PaidMessagePriceChanged: PaidMessagesPriceChanged
     ReactionType: Reaction
     ChatFullInfo: Chat
+    VideoChatParticipantsInvited: VideoChatMembersInvited
+    EmojiType: EmojiStatus
+    ChatShareTheme: ShareTheme
+    BackgroundType: ChatBackground
+    BackgroundFill: GiftBackground
+    PaidMedia: PaidMediaPreview
+    InputPaidMedia: InputMedia
+    SharedUser: User
+    BusinessOpeningHours: BusinessWorkingHours
+    BusinessOpeningHoursInterval: BusinessWeeklyOpen
+    VideoQuality: Video
+    BotFullInfo: User
 
   type_unsupported:
     Update: MTProto pushes parsed updates straight to handlers; there is no Update object
@@ -21,6 +33,32 @@ botapi:
     MaybeInaccessibleMessage: union of Message and InaccessibleMessage, neither modelled
     ResponseParameters: MTProto surfaces these as typed RPCError subclasses
     InputFile: uploads take a path or a file object directly, with no wrapper type
+    BotName: get_bot_name returns the plain string, not a one-field wrapper
+    BotDescription: get_bot_info_description returns the plain string
+    BotShortDescription: get_bot_info_short_description returns the plain string
+    BusinessLocation: MTProto businessLocation is not parsed into a dedicated type
+    ChatBoostAdded: Message.chat_boost carries the boost count as a plain int
+    EncryptedCredentials: Telegram Passport lives server-side (account.getAuthorizationForm), which vekgram does not implement
+    EncryptedPassportElement: Telegram Passport lives server-side (account.getAuthorizationForm), which vekgram does not implement
+    PassportData: Telegram Passport lives server-side (account.getAuthorizationForm), which vekgram does not implement
+    PassportFile: Telegram Passport lives server-side (account.getAuthorizationForm), which vekgram does not implement
+    GiftInfo: Message.gift carries the Gift directly
+    Gifts: get_available_gifts and get_chat_gifts return the list of Gift directly
+    InlineQueryResultsButton: answer_inline_query takes switch_pm_text / switch_pm_parameter / switch_webview_url directly
+    MessageAutoDeleteTimerChanged: Message.set_message_auto_delete_time carries the seconds as a plain int
+    OwnedGift: MTProto models owned gifts through starGift / starGiftUnique attributes, not a Bot API OwnedGift union
+    OwnedGiftRegular: member of the unmodelled OwnedGift union
+    OwnedGiftUnique: member of the unmodelled OwnedGift union
+    OwnedGifts: MTProto returns gift lists inline; there is no OwnedGifts container
+    PaidMessagesWaived: Message.no_paid_messages_token_used carries the flag
+    PollMedia: poll media is flattened into description_media / explanation (FormattedText)
+    UniqueGift: MTProto models unique gifts as starGiftUnique with StarGiftAttribute members
+    UniqueGiftBackdrop: carried by the starGiftAttributeBackdrop attribute
+    UniqueGiftBackdropColors: carried by the starGiftAttributeBackdrop attribute
+    UniqueGiftColors: no MTProto equivalent; the TL schema has no gift colour scheme
+    UniqueGiftInfo: Message.gift carries the gift information directly
+    UniqueGiftModel: carried by the starGiftAttributeModel attribute
+    UniqueGiftSymbol: carried by the starGiftAttributePattern attribute
 
   method_rename:
     setMyCommands: set_bot_commands
@@ -195,6 +233,18 @@ botapi:
       has_hidden_members: is_members_hidden
       max_reaction_count: reactions_limit
       personal_chat: personal_channel
+    SharedUser:
+      user_id: id
+    BusinessOpeningHours:
+      time_zone_name: timezone
+      opening_hours: working_hours
+    BusinessOpeningHoursInterval:
+      opening_minute: start_minute
+      closing_minute: end_minute
+    BotFullInfo:
+      active_usernames: usernames
+      has_topics_enabled: has_topics
+      needs_inline_query_location: inline_need_location
 
   field_unsupported:
     Gift:
@@ -269,6 +319,13 @@ botapi:
     User:
       supports_inline_queries: >-
         inline_query_placeholder is set only for bots that accept inline queries
+    BotFullInfo:
+      supports_inline_queries: >-
+        inline_query_placeholder is set only for bots that accept inline queries
+    File:
+      file_path: >-
+        downloads resolve the local path themselves; the Bot API server-side
+        file_path is not exposed
     Message:
       passport_data: Telegram Passport is not implemented; no SecureValue type exists
     ChatFullInfo:
@@ -591,8 +648,58 @@ mtproto:
       bot: user_id
     set_chat_permissions:
       banned_rights: permissions
+    get_bot_commands:
+      lang_code: language_code
+    set_bot_commands:
+      lang_code: language_code
+    delete_bot_commands:
+      lang_code: language_code
+    get_bot_name:
+      bot: for_my_bot
+      lang_code: language_code
+    get_bot_info_description:
+      bot: for_my_bot
+      lang_code: language_code
+    get_bot_info_short_description:
+      bot: for_my_bot
+      lang_code: language_code
+    set_bot_name:
+      bot: for_my_bot
+      lang_code: language_code
+    set_bot_info_description:
+      bot: for_my_bot
+      lang_code: language_code
+    set_bot_info_short_description:
+      bot: for_my_bot
+      lang_code: language_code
+      about: short_description
+    set_my_settings:
+      bot: for_my_bot
+      inline_mode: supports_inline_queries
+      inline_placeholder: inline_query_placeholder
+      inline_geo: needs_inline_query_location
+      inline_feedback: inline_feedback_share_denominator
+      nochats: can_join_groups
+      chat_history: can_read_all_group_messages
+      business: can_connect_to_business
+      guestchat: supports_guest_queries
+      guard: supports_join_request_queries
+      forum_view: has_topics_enabled
+      forum_can_manage_topics: allows_users_to_create_topics
+      forum_sidebar: has_topic_sidebar
+      bot_to_bot_communication_mode: can_communicate_with_bots
+      callback_mode: callback_query_mode
 
   field_unsupported:
+    set_bot_name:
+      about: setting the short description goes through set_bot_info_short_description
+      description: setting the description goes through set_bot_info_description
+    set_bot_info_description:
+      name: setting the name goes through set_bot_name
+      about: setting the short description goes through set_bot_info_short_description
+    set_bot_info_short_description:
+      name: setting the name goes through set_bot_name
+      description: setting the description goes through set_bot_info_description
     create_forum_topic:
       title_missing: the method always sends a title, so it never marks one absent
     get_me:
