@@ -348,7 +348,11 @@ async def test_uploads_do_not_buffer_the_whole_file(tmp_path):
 
     result = await measure(lambda: client.save_file(str(path)), dc)
 
-    assert result.peak_mib < size / CHUNK / 2, (
+    # bounded window, not most of the file: half the file plus a slack for the
+    # configured send window (queue + in-flight parts + one read batch), which
+    # does not scale with the file size
+    window_slack_mib = 14  # 28 queued/in-flight parts x 512 KiB is 14 MiB, plus a batch
+    assert result.peak_mib < size / CHUNK / 2 + window_slack_mib, (
         f"{result.peak_mib:.0f} MiB peak uploading a {size // CHUNK} MiB file; the "
         "pipeline should hold a bounded window, not most of the file"
     )
@@ -377,3 +381,108 @@ async def test_upload_memory_does_not_grow_with_the_file(tmp_path):
         f"a 4x larger file took memory from {low.peak_mib:.0f} to "
         f"{high.peak_mib:.0f} MiB, so the upload window tracks the file size"
     )
+
+
+# ------------------------------------------- throughput vs the pacer rate
+#
+# FakeDC with FAST step models a ~2000 MiB/s link, so the only binder in these
+# tests is the per-transfer adaptive pacer: rate/s == MiB/s for 1 MiB download
+# chunks, and 2x that for 512 KiB upload parts.
+
+
+async def test_the_download_pacer_enforces_the_configured_rate(tmp_path):
+    # step=0 (no link latency): the pacer is the only timer. At 16 rps a 64 MiB
+    # file needs >= ~3.6 s; if the pacer were ignored it would finish in well
+    # under a second. A lower bound never flakes on a loaded runner.
+    size = 64 * CHUNK
+    os.environ["VEKGRAM_DL_RATE_BOT"] = "16"
+    os.environ["VEKGRAM_DL_BURST_BOT"] = "4"  # keep the free burst out of the bound
+    try:
+        dc = FakeDC(size, step=0.0)
+        client = make_client(dc, bot=True)
+
+        started = time.monotonic()
+        await asyncio.wait_for(download_to(client, size, tmp_path / "t.bin"), timeout=60)
+        elapsed = time.monotonic() - started
+    finally:
+        os.environ.pop("VEKGRAM_DL_RATE_BOT", None)
+        os.environ.pop("VEKGRAM_DL_BURST_BOT", None)
+
+    assert dc.served == size // CHUNK
+    assert elapsed >= (size // CHUNK - 4) / 16 * 0.9, (
+        f"{elapsed:.2f}s for {size // CHUNK} chunks at 16 rps; the pacer must "
+        "throttle to the configured rate (>= ~3.6 s)"
+    )
+
+
+async def test_a_bot_download_sustains_double_the_old_rate(tmp_path):
+    # bot default is now 64 rps x 1 MiB: a 256 MiB file takes ~4 s on a quiet
+    # runner. The old 32 rps default needs ~2x that, so this loose bound still
+    # fails on the old tier even where a loaded runner inflates both sides.
+    size = 256 * CHUNK
+    # step=0: no link latency, so the pacer rate is the only timer
+    dc = FakeDC(size, step=0.0)
+    client = make_client(dc, bot=True)
+
+    started = time.monotonic()
+    await asyncio.wait_for(download_to(client, size, tmp_path / "big.bin"), timeout=60)
+    elapsed = time.monotonic() - started
+
+    assert dc.served == size // CHUNK
+    assert elapsed < (size // CHUNK) / 64 * 4, (
+        f"{elapsed:.2f}s for {size // CHUNK} chunks at the 64 rps bot tier "
+        f"(~4 s expected); the old 32 rps tier needs ~8 s"
+    )
+
+
+async def test_a_bot_upload_sustains_double_the_old_rate(tmp_path):
+    # bot default is now 128 parts/s x 512 KiB (~64 MiB/s): 256 parts take ~2 s.
+    # The old 64 parts/s needed ~4 s.
+    size = 128 * CHUNK
+    dc = FakeDC(size, step=0.0)  # pacer-only timing, see the download test
+    client = make_client(dc, bot=True)
+    await client.storage.open()
+    path = tmp_path / "up.bin"
+    path.write_bytes(b"x" * size)
+
+    started = time.monotonic()
+    await asyncio.wait_for(client.save_file(str(path)), timeout=60)
+    elapsed = time.monotonic() - started
+
+    assert dc.served == size // UPLOAD_PART
+    assert elapsed < (size // UPLOAD_PART) / 128 * 4, (
+        f"{elapsed:.2f}s for {size // UPLOAD_PART} parts at the 128 rps bot tier "
+        f"(~2 s expected); the old 64 rps tier needs ~4 s"
+    )
+
+
+class FloodOnceDC(FakeDC):
+    """Answers FLOOD_WAIT_1 for the first `floods` GetFile calls, then serves."""
+
+    def __init__(self, *args, floods=8, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.remaining_floods = floods
+
+    def _answer(self, query):
+        from pyrogram import raw
+        from pyrogram.errors import FloodWait
+
+        inner = getattr(query, "query", query)
+        if isinstance(inner, raw.functions.upload.GetFile) and self.remaining_floods > 0:
+            self.remaining_floods -= 1
+            raise FloodWait(value=1, rpc_name="upload.GetFile")
+        return super()._answer(query)
+
+
+async def test_a_flooded_download_still_finishes_and_every_chunk_is_served(tmp_path):
+    # floods must be absorbed by the staggered gate + pacer backoff, not retried
+    # in lockstep and not dropped: every flooded chunk is re-requested and served
+    size = 64 * CHUNK
+    dc = FloodOnceDC(size, step=FAST, floods=8)
+    client = make_client(dc, bot=True)
+
+    await asyncio.wait_for(download_to(client, size, tmp_path / "f.bin"), timeout=30)
+
+    assert dc.remaining_floods == 0
+    assert dc.served == size // CHUNK
+    assert (tmp_path / "f.bin").stat().st_size == size

@@ -771,9 +771,15 @@ async def test_parallel_cdn_download_reuploads_once_and_recovers():
 def test_download_tier_defaults_and_env_override(monkeypatch):
     from pyrogram.client import _download_tier_params
 
-    assert _download_tier_params(True, False) == (6, 4, 32, 16)
-    assert _download_tier_params(False, True) == (6, 4, 150, 35)
-    assert _download_tier_params(False, False) == (5, 3, 16, 16)
+    # defaults are sized for ~2x the previously typical ~19 MB/s: a 1 MiB chunk
+    # per request means rate/s == MiB/s, so 64 rps caps a bot download at 64 MiB/s
+    assert _download_tier_params(True, False) == (8, 6, 64, 32)
+    assert _download_tier_params(False, True) == (10, 6, 150, 48)
+    assert _download_tier_params(False, False) == (6, 4, 32, 24)
+
+    # and every tier is at least double the old floor (bot 32 rps, user 16 rps)
+    assert _download_tier_params(True, False)[2] >= 2 * 32
+    assert _download_tier_params(False, False)[2] >= 2 * 16
 
     monkeypatch.setenv("VEKGRAM_DL_RATE_BOT", "99")
     assert _download_tier_params(True, False)[2] == 99
@@ -782,9 +788,13 @@ def test_download_tier_defaults_and_env_override(monkeypatch):
 def test_upload_tier_defaults_and_env_override(monkeypatch):
     from pyrogram.methods.advanced.save_file import _upload_tier_params
 
-    assert _upload_tier_params(True, False) == (64, 10)
+    # 512 KiB per part, so parts/s is twice MiB/s: 128 parts/s caps a bot at 64 MiB/s
+    assert _upload_tier_params(True, False) == (128, 14)
     assert _upload_tier_params(False, True) == (300, 14)
-    assert _upload_tier_params(False, False) == (32, 12)
+    assert _upload_tier_params(False, False) == (64, 12)
+
+    assert _upload_tier_params(True, False)[0] >= 2 * 64
+    assert _upload_tier_params(False, False)[0] >= 2 * 32
 
     monkeypatch.setenv("VEKGRAM_UPLOAD_RATE_BOT", "7")
     assert _upload_tier_params(True, False)[0] == 7
@@ -1439,15 +1449,19 @@ async def test_cdn_sessions_are_pooled_across_downloads():
     async for chunk in client.get_file(document(), SIZE):
         total += len(chunk)
 
+    from pyrogram.client import _download_tier_params
+
+    user_pool = _download_tier_params(False, False)[0]  # this client is a plain user
+
     assert total == SIZE
-    assert len(created) == min(5, SIZE // CHUNK), "first download builds the pool once"
+    assert len(created) == min(user_pool, SIZE // CHUNK), "first download builds the pool once"
 
     total = 0
     async for chunk in client.get_file(document(), SIZE):
         total += len(chunk)
 
     assert total == SIZE
-    assert len(created) == min(5, SIZE // CHUNK), (
+    assert len(created) == min(user_pool, SIZE // CHUNK), (
         "the second CDN download must reuse the pooled sessions, not dial new ones"
     )
 
