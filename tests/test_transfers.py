@@ -59,7 +59,9 @@ class FakeClient:
     get_file = pyrogram.Client.get_file
     handle_download = pyrogram.Client.handle_download
     read_ahead_slots = pyrogram.Client.read_ahead_slots
+    disk_write_slots = pyrogram.Client.disk_write_slots
     MAX_READ_AHEAD_CHUNKS = pyrogram.Client.MAX_READ_AHEAD_CHUNKS
+    MAX_DISK_WRITE_CHUNKS = pyrogram.Client.MAX_DISK_WRITE_CHUNKS
     MEDIA_POOL_CAP = pyrogram.Client.MEDIA_POOL_CAP
     _media_pool = pyrogram.Client._media_pool
 
@@ -175,6 +177,36 @@ async def test_get_file_records_a_resume_offset_only_after_its_write(tmp_path, m
     assert writes == written == [0, CHUNK]
     assert records == [CHUNK]
     assert events.index(("written", CHUNK)) < events.index(("record", CHUNK))
+
+
+async def test_write_mode_draws_the_tighter_disk_budget_not_the_read_ahead_one(tmp_path, monkeypatch):
+    # chunks bound for disk stay resident until their offloaded pwrite ends, so
+    # in-flight disk writes must be capped well below the 64-chunk read-ahead
+    import pyrogram.client as client_mod
+
+    monkeypatch.setattr(FakeClient, "MAX_DISK_WRITE_CHUNKS", 2)
+
+    inflight = 0
+    peak = 0
+    real_write_at = client_mod.write_at
+
+    def spy_write_at(fd, data, offset):
+        nonlocal inflight, peak
+        inflight += 1
+        peak = max(peak, inflight)
+        try:
+            return real_write_at(fd, data, offset)
+        finally:
+            inflight -= 1
+
+    monkeypatch.setattr(client_mod, "write_at", spy_write_at)
+
+    data = b"".join([b"c" * CHUNK] * 8)
+    content = await download(tmp_path, [b"c" * CHUNK] * 8, len(data))
+
+    assert content == data
+    # 2 disk slots, plus the very first chunk which is written without a slot
+    assert peak <= 3, f"{peak} disk writes in flight at once; the disk budget is 2"
 
 
 def test_write_at_serializes_the_lseek_write_fallback(monkeypatch, tmp_path):

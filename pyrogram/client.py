@@ -126,12 +126,20 @@ _transfer_budgets: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 
 
 def transfer_budget(size: int) -> asyncio.Semaphore:
+    # one semaphore per (loop, size): the read-ahead budget and the disk-write
+    # budget must be independent on the same loop
     loop = asyncio.get_event_loop()
-    budget = _transfer_budgets.get(loop)
+    budgets = _transfer_budgets.get(loop)
+
+    if budgets is None:
+        budgets = {}
+        _transfer_budgets[loop] = budgets
+
+    budget = budgets.get(size)
 
     if budget is None:
         budget = asyncio.Semaphore(size)
-        _transfer_budgets[loop] = budget
+        budgets[size] = budget
 
     return budget
 
@@ -658,6 +666,10 @@ class Client(Methods):
     MEDIA_SESSION_REAP_INTERVAL = 60
 
     MAX_READ_AHEAD_CHUNKS = int(os.environ.get("VEKGRAM_MAX_READ_AHEAD", 64))
+    # chunks resident in memory while their offloaded disk write is in flight;
+    # write-mode downloads count against this tighter budget instead of the
+    # read-ahead one, so 1 MiB parts are not held across executor round-trips
+    MAX_DISK_WRITE_CHUNKS = int(os.environ.get("VEKGRAM_MAX_DISK_WRITE_CHUNKS", 24))
 
     DOWNLOAD_POOL_SIZE = 4  # fallback default
     MEDIA_POOL_CAP = 16
@@ -881,6 +893,10 @@ class Client(Methods):
     @property
     def read_ahead_slots(self) -> asyncio.Semaphore:
         return transfer_budget(self.MAX_READ_AHEAD_CHUNKS)
+
+    @property
+    def disk_write_slots(self) -> asyncio.Semaphore:
+        return transfer_budget(self.MAX_DISK_WRITE_CHUNKS)
 
     @property
     def loop(self) -> asyncio.AbstractEventLoop:
@@ -1949,6 +1965,9 @@ class Client(Methods):
                 _resume = _resume if _write_mode else None
                 data_ready = asyncio.Event()
                 buffer_slots = ReadAhead(self.read_ahead_slots)
+                # write-mode downloads draw from the tighter disk budget: a
+                # chunk stays resident until its offloaded pwrite completes
+                disk_slots = ReadAhead(self.disk_write_slots)
                 received = {}
                 work = asyncio.Queue()
                 tasks = []
@@ -1969,13 +1988,16 @@ class Client(Methods):
 
                 async def _worker(session):
                     nonlocal _done_count, _dl_flood_until, _dl_flood_warned
+                    # a chunk bound for disk stays resident until its offloaded
+                    # pwrite completes, so write-mode draws the tighter budget
+                    slots = disk_slots if _write_mode else buffer_slots
                     while True:
-                        await buffer_slots.acquire()
+                        await slots.acquire()
 
                         try:
                             offset = work.get_nowait()
                         except asyncio.QueueEmpty:
-                            buffer_slots.release()
+                            slots.release()
                             return
 
                         try:
@@ -2021,7 +2043,7 @@ class Client(Methods):
                                     )
                                     await asyncio.sleep(wait + flood_wait_jitter(amount))
                         except BaseException:
-                            buffer_slots.release()
+                            slots.release()
                             raise
 
                         _getfile_rate.on_success()
@@ -2033,7 +2055,7 @@ class Client(Methods):
                             # every other session on a slow disk; the sidecar
                             # record rides along inside the same unit
                             await _offload_write(self.loop, self.executor, _write_fd, chunk_data, offset, record=_record, pending=_pending_writes)
-                            buffer_slots.release()
+                            slots.release()
                         else:
                             received[offset] = chunk_data
 
@@ -2113,6 +2135,7 @@ class Client(Methods):
                         await asyncio.gather(*list(_pending_writes), return_exceptions=True)
 
                     buffer_slots.release_all()
+                    disk_slots.release_all()
 
                 _resumed_first = _resume is not None and offset_bytes in _resume
 
@@ -2256,6 +2279,7 @@ class Client(Methods):
                             # record) before the file/sidecar are closed
                             await asyncio.gather(*list(_pending_writes), return_exceptions=True)
                         buffer_slots.release_all()
+                        disk_slots.release_all()
 
                 elif isinstance(r, raw.types.upload.FileCdnRedirect):
                     await _drop_prefetch()
@@ -2378,14 +2402,15 @@ class Client(Methods):
 
                             async def _cdn_worker(sess):
                                 nonlocal _cdn_done, _cdn_flood_until, _cdn_flood_warned
+                                slots = disk_slots if _write_mode else buffer_slots
 
                                 while True:
-                                    await buffer_slots.acquire()
+                                    await slots.acquire()
 
                                     try:
                                         at = cdn_work.get_nowait()
                                     except asyncio.QueueEmpty:
-                                        buffer_slots.release()
+                                        slots.release()
                                         return
 
                                     try:
@@ -2478,12 +2503,12 @@ class Client(Methods):
 
                                         await self.loop.run_in_executor(self.crypto_executor, _check_all_hashes)
                                     except BaseException:
-                                        buffer_slots.release()
+                                        slots.release()
                                         raise
 
                                     if _write_mode:
                                         await _offload_write(self.loop, self.executor, _write_fd, decrypted_chunk, at, record=_record, pending=_pending_writes)
-                                        buffer_slots.release()
+                                        slots.release()
                                     else:
                                         cdn_received[at] = decrypted_chunk
 
@@ -2664,6 +2689,7 @@ class Client(Methods):
                         if cdn_tasks:
                             await asyncio.gather(*cdn_tasks, return_exceptions=True)
                             buffer_slots.release_all()
+                            disk_slots.release_all()
                         else:
                             for _t in list(_report_tasks):
                                 if not _t.done():
