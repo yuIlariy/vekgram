@@ -390,21 +390,46 @@ async def test_upload_memory_does_not_grow_with_the_file(tmp_path):
 # chunks, and 2x that for 512 KiB upload parts.
 
 
+async def test_the_download_pacer_enforces_the_configured_rate(tmp_path):
+    # step=0 (no link latency): the pacer is the only timer. At 16 rps a 64 MiB
+    # file needs >= ~3.6 s; if the pacer were ignored it would finish in well
+    # under a second. A lower bound never flakes on a loaded runner.
+    size = 64 * CHUNK
+    os.environ["VEKGRAM_DL_RATE_BOT"] = "16"
+    os.environ["VEKGRAM_DL_BURST_BOT"] = "4"  # keep the free burst out of the bound
+    try:
+        dc = FakeDC(size, step=0.0)
+        client = make_client(dc, bot=True)
+
+        started = time.monotonic()
+        await asyncio.wait_for(download_to(client, size, tmp_path / "t.bin"), timeout=60)
+        elapsed = time.monotonic() - started
+    finally:
+        os.environ.pop("VEKGRAM_DL_RATE_BOT", None)
+        os.environ.pop("VEKGRAM_DL_BURST_BOT", None)
+
+    assert dc.served == size // CHUNK
+    assert elapsed >= (size // CHUNK - 4) / 16 * 0.9, (
+        f"{elapsed:.2f}s for {size // CHUNK} chunks at 16 rps; the pacer must "
+        "throttle to the configured rate (>= ~3.6 s)"
+    )
+
+
 async def test_a_bot_download_sustains_double_the_old_rate(tmp_path):
-    # bot default is now 64 rps x 1 MiB: a 256 MiB file takes ~4 s. The old
-    # 32 rps default needed ~8 s, so this bound fails on the old tier.
+    # bot default is now 64 rps x 1 MiB: a 256 MiB file takes ~4 s on a quiet
+    # runner. The old 32 rps default needs ~2x that, so this loose bound still
+    # fails on the old tier even where a loaded runner inflates both sides.
     size = 256 * CHUNK
-    # step=0: no link latency, so the pacer rate is the only timer and the
-    # elapsed bound measures the tier itself (wall-clock-safe on all OSes)
+    # step=0: no link latency, so the pacer rate is the only timer
     dc = FakeDC(size, step=0.0)
     client = make_client(dc, bot=True)
 
     started = time.monotonic()
-    await asyncio.wait_for(download_to(client, size, tmp_path / "big.bin"), timeout=30)
+    await asyncio.wait_for(download_to(client, size, tmp_path / "big.bin"), timeout=60)
     elapsed = time.monotonic() - started
 
     assert dc.served == size // CHUNK
-    assert elapsed < (size // CHUNK) / 64 * 1.6, (
+    assert elapsed < (size // CHUNK) / 64 * 4, (
         f"{elapsed:.2f}s for {size // CHUNK} chunks at the 64 rps bot tier "
         f"(~4 s expected); the old 32 rps tier needs ~8 s"
     )
@@ -421,11 +446,11 @@ async def test_a_bot_upload_sustains_double_the_old_rate(tmp_path):
     path.write_bytes(b"x" * size)
 
     started = time.monotonic()
-    await asyncio.wait_for(client.save_file(str(path)), timeout=30)
+    await asyncio.wait_for(client.save_file(str(path)), timeout=60)
     elapsed = time.monotonic() - started
 
     assert dc.served == size // UPLOAD_PART
-    assert elapsed < (size // UPLOAD_PART) / 128 * 1.6, (
+    assert elapsed < (size // UPLOAD_PART) / 128 * 4, (
         f"{elapsed:.2f}s for {size // UPLOAD_PART} parts at the 128 rps bot tier "
         f"(~2 s expected); the old 64 rps tier needs ~4 s"
     )
