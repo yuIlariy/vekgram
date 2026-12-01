@@ -18,6 +18,8 @@ types:
     - Animation
     - AreaPosition
     - Audio
+    - BackgroundFill
+    - BackgroundType
     - Birthdate
     - BotAccessSettings
     - BotCommand
@@ -29,9 +31,12 @@ types:
     - BotCommandScopeChatAdministrators
     - BotCommandScopeChatMember
     - BotCommandScopeDefault
+    - BotFullInfo
     - BusinessBotRights
     - BusinessConnection
     - BusinessIntro
+    - BusinessOpeningHours
+    - BusinessOpeningHoursInterval
     - CallbackGame
     - CallbackQuery
     - Chat
@@ -49,6 +54,7 @@ types:
     - ChatOwnerLeft
     - ChatPermissions
     - ChatPhoto
+    - ChatShareTheme
     - ChatShared
     - Checklist
     - ChecklistTask
@@ -66,8 +72,10 @@ types:
     - DirectMessagesTopic
     - DisabledButton
     - Document
+    - EmojiType
     - EphemeralMessageParameters
     - ExternalReplyInfo
+    - File
     - ForceReply
     - ForumTopic
     - ForumTopicClosed
@@ -121,6 +129,7 @@ types:
     - InputMediaVideo
     - InputMediaVoiceNote
     - InputMessageContent
+    - InputPaidMedia
     - InputPollMedia
     - InputPollOption
     - InputPollOptionMedia
@@ -187,6 +196,7 @@ types:
     - MessageReactionCountUpdated
     - MessageReactionUpdated
     - OrderInfo
+    - PaidMedia
     - PaidMediaInfo
     - PaidMediaPreview
     - PaidMessagePriceChanged
@@ -263,6 +273,7 @@ types:
     - SentWebAppMessage
     - SharedWidgetQuery
     - ShippingAddress
+    - SharedUser
     - ShippingOption
     - ShippingQuery
     - StarAmount
@@ -283,15 +294,18 @@ types:
     - TonNftAttribute
     - TonWalletCard
     - TonWalletCardSticker
+    - TonWalletTransfer
     - User
     - UserRating
     - UsersShared
     - Venue
     - Video
     - VideoChatEnded
+    - VideoChatParticipantsInvited
     - VideoChatScheduled
     - VideoChatStarted
     - VideoNote
+    - VideoQuality
     - Voice
     - WebAppData
     - WebAppInfo
@@ -335,6 +349,7 @@ methods:
     - deleteForumTopic
     - deleteMessageReaction
     - deleteMessages
+    - deleteMyCommands
     - editChatInviteLink
     - editEphemeralMessageCaption
     - editEphemeralMessageMedia
@@ -366,6 +381,11 @@ methods:
     - getManagedBotAccessSettings
     - getManagedBotToken
     - getMe
+    - getMyCommands
+    - getMyDescription
+    - getMyName
+    - getMyShortDescription
+    - getMyStarBalance
     - getUserPersonalChatMessages
     - leaveChat
     - logOut
@@ -410,6 +430,11 @@ methods:
     - setChatTitle
     - setGameScore
     - setManagedBotAccessSettings
+    - setMyCommands
+    - setMyDescription
+    - setMyName
+    - setMySettings
+    - setMyShortDescription
     - stopPoll
     - transferBusinessAccountStars
     - transferGift
@@ -418,25 +443,4 @@ methods:
     - unpinChatMessage
     - upgradeGift
   pending:
-    deleteMyCommands:
-      mtproto: [lang_code]
-    getMyCommands:
-      mtproto: [lang_code]
-    getMyDescription:
-      mtproto: [bot, lang_code]
-    getMyName:
-      mtproto: [bot, lang_code]
-    getMyShortDescription:
-      mtproto: [bot, lang_code]
-    getMyStarBalance:
-      mtproto: [ascending, inbound, limit, offset, outbound, subscription_id, ton]
-    setMyCommands:
-      mtproto: [lang_code]
-    setMyDescription:
-      mtproto: [about, bot, lang_code, name]
-    setMyName:
-      mtproto: [about, bot, description, lang_code]
-    setMySettings:
-      mtproto: [bot, bot_to_bot_communication_mode, business, callback_mode, chat_history, forum_can_manage_topics, forum_sidebar, forum_view, guard, guestchat, inline_feedback, inline_geo, inline_mode, inline_placeholder, nochats]
-    setMyShortDescription:
-      mtproto: [about, bot, description, lang_code, name]
+    {}
