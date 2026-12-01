@@ -1494,6 +1494,7 @@ docs = [
 ]
 fast = [
     { name = "uvloop", marker = "(platform_python_implementation == 'CPython' and sys_platform == 'darwin') or (platform_python_implementation == 'CPython' and sys_platform == 'linux')" },
+    { name = "warpcrypto" },
 ]
 mongo = [
     { name = "motor" },
@@ -1523,6 +1524,7 @@ requires-dist = [
     { name = "twine", marker = "extra == 'dev'", specifier = ">=5" },
     { name = "uvloop", marker = "(platform_python_implementation == 'CPython' and sys_platform == 'darwin' and extra == 'fast') or (platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'fast')", specifier = "<=0.23.0" },
     { name = "warpcrypto", specifier = ">=2.0.8" },
+    { name = "warpcrypto", marker = "extra == 'fast'", specifier = ">=2.0.8" },
 ]
 provides-extras = ["botapi", "dev", "docs", "fast", "mongo", "redis"]
 

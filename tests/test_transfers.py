@@ -1445,3 +1445,63 @@ def test_resolve_download_dir_accepts_path_objects_and_recreates(tmp_path):
     shutil.rmtree(first)
     assert resolve_download_dir(target) == first
     assert os.path.isdir(first), "a deleted directory is recreated, not trusted from cache"
+
+
+# ------------------------------------------- paid media downloads in parallel
+
+
+async def test_paid_media_items_download_in_parallel():
+    workdir = tempfile.mkdtemp()
+    app = pyrogram.Client("paidpar", api_id=1, api_hash="x", in_memory=True, workdir=workdir)
+    app.me = SimpleNamespace(is_bot=False, is_premium=False, id=1)
+
+    inflight = 0
+    peak = 0
+
+    async def handle_download(packet):
+        nonlocal inflight, peak
+        inflight += 1
+        peak = max(peak, inflight)
+        await asyncio.sleep(0.05)
+        inflight -= 1
+        return os.path.join(str(packet[1]), packet[2])
+
+    app.handle_download = handle_download
+
+    message = blank(types.Message)
+    message.paid_media = types.PaidMediaInfo(
+        stars_amount=5, media=[fake_media(f"m{i}.bin") for i in range(5)]
+    )
+
+    result = await app.download_media(message)
+
+    assert len(result) == 5
+    assert peak > 1, f"paid media items must download concurrently, peak was {peak}"
+
+
+async def test_paid_media_non_blocking_download_still_returns_none():
+    workdir = tempfile.mkdtemp()
+    app = pyrogram.Client("paidnb", api_id=1, api_hash="x", in_memory=True, workdir=workdir)
+    app.me = SimpleNamespace(is_bot=False, is_premium=False, id=1)
+
+    started = []
+
+    async def handle_download(packet):
+        started.append(packet[2])
+        return os.path.join(str(packet[1]), packet[2])
+
+    app.handle_download = handle_download
+
+    message = blank(types.Message)
+    message.paid_media = types.PaidMediaInfo(
+        stars_amount=5, media=[fake_media("a.bin"), fake_media("b.bin")]
+    )
+
+    result = await app.download_media(message, block=False)
+
+    assert result is None
+
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+    assert sorted(started) == ["a.bin", "b.bin"], "non-blocking downloads still start in the background"

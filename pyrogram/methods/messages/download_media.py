@@ -119,7 +119,7 @@ async def download_paid_media(
     progress_args: tuple
 ) -> Optional[List[Union[str, BinaryIO]]]:
     directory, name = os.path.split(file_name)
-    results = []
+    items = []
 
     for index, item in enumerate(media):
         item_name = name
@@ -128,17 +128,37 @@ async def download_paid_media(
             stem, extension = os.path.splitext(name)
             item_name = "{}_{}{}".format(stem, index + 1, extension)
 
-        result = await client.download_media(
+        items.append((item, os.path.join(directory, item_name)))
+
+    if not block:
+        # fire-and-forget, same as a single non-blocking download
+        for item, item_name in items:
+            await client.download_media(
+                item,
+                file_name=item_name,
+                in_memory=in_memory,
+                block=False,
+                progress=progress,
+                progress_args=progress_args
+            )
+
+        return None
+
+    # a paid album is several independent files: download them in parallel,
+    # bounded by the client's get_file_semaphore like any other download
+    results = await asyncio.gather(*(
+        client.download_media(
             item,
-            file_name=os.path.join(directory, item_name),
+            file_name=item_name,
             in_memory=in_memory,
-            block=block,
+            block=True,
             progress=progress,
             progress_args=progress_args
         )
+        for item, item_name in items
+    ))
 
-        if result is not None:
-            results.append(result)
+    results = [r for r in results if r is not None]
 
     return results or None
 
