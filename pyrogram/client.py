@@ -2140,6 +2140,13 @@ class Client(Methods):
 
                 _resumed_first = _resume is not None and offset_bytes in _resume
 
+                if _write_mode and not _resumed_first:
+                    # the first chunk is fetched outside the worker pool; it draws
+                    # a disk slot itself so resident chunks stay inside the shared
+                    # budget no matter how many transfers run at once (released
+                    # after its write, or by release_all on any drop path)
+                    await disk_slots.acquire()
+
                 try:
                     if _resumed_first:
                         # the first chunk is already on disk: no request, no rewrite
@@ -2172,6 +2179,7 @@ class Client(Methods):
                             if _write_mode:
                                 # write at this chunk's offset, before it advances
                                 await _offload_write(self.loop, self.executor, _write_fd, first_chunk, offset_bytes, pending=_pending_writes)
+                                disk_slots.release()
                             else:
                                 _write_file.seek(0)
                                 _write_file.write(first_chunk)
