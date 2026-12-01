@@ -16,12 +16,15 @@
 #  You should have received a copy of the GNU Lesser General Public License
 #  along with Pyrogram.  If not, see <http://www.gnu.org/licenses/>.
 
+import logging
 from io import BytesIO
 from typing import cast, Union, Any
 
 from .int import Int, Long
 from ..list import List
 from ..tl_object import TLObject
+
+log = logging.getLogger(__name__)
 
 
 class Vector(bytes, TLObject):
@@ -55,6 +58,7 @@ class Vector(bytes, TLObject):
         try:
             return List([TLObject.read(data) for _ in range(count)])
         except Exception:
+            log.debug("Vector: TLObject read failed, falling back to per-item size sniffing", exc_info=True)
             data.seek(pos)
 
         size = (data.seek(0, 2) - pos) / count

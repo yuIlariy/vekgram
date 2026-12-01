@@ -29,6 +29,7 @@ import re
 import shutil
 import struct
 import sys
+import threading
 import weakref
 import time
 from collections import OrderedDict
@@ -125,12 +126,20 @@ _transfer_budgets: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 
 
 def transfer_budget(size: int) -> asyncio.Semaphore:
+    # one semaphore per (loop, size): the read-ahead budget and the disk-write
+    # budget must be independent on the same loop
     loop = asyncio.get_event_loop()
-    budget = _transfer_budgets.get(loop)
+    budgets = _transfer_budgets.get(loop)
+
+    if budgets is None:
+        budgets = {}
+        _transfer_budgets[loop] = budgets
+
+    budget = budgets.get(size)
 
     if budget is None:
         budget = asyncio.Semaphore(size)
-        _transfer_budgets[loop] = budget
+        budgets[size] = budget
 
     return budget
 
@@ -236,14 +245,18 @@ class ReadAhead:
 
 
 _pwrite = getattr(os, "pwrite", None)
+# os.pwrite is positional, so any number of threads may call it concurrently.
+# The fallback below (lseek + write) shares the fd offset, so it must be
+# serialized once download workers write from the executor in parallel.
+_write_fallback_lock = threading.Lock()
 
 
 def write_at(fd: int, data: bytes, offset: int) -> None:
     """Write *data* at *offset* without disturbing the file position.
 
-    ``os.pwrite`` is POSIX-only. On Windows the seek and the write are two
-    syscalls with no await between them, so concurrent download workers on the
-    event loop cannot interleave.
+    ``os.pwrite`` is POSIX-only and thread-safe. On Windows the seek and the
+    write are two syscalls sharing the fd offset, so the fallback is guarded
+    by ``_write_fallback_lock``.
     """
     view = memoryview(data)
 
@@ -254,10 +267,55 @@ def write_at(fd: int, data: bytes, offset: int) -> None:
             offset += written
         return
 
-    os.lseek(fd, offset, os.SEEK_SET)
+    with _write_fallback_lock:
+        os.lseek(fd, offset, os.SEEK_SET)
 
-    while view:
-        view = view[os.write(fd, view):]
+        while view:
+            view = view[os.write(fd, view):]
+
+
+def _write_and_record(fd: int, data: bytes, offset: int, record) -> None:
+    """Write a chunk and record its offset as one unit, inside one thread.
+
+    The resume sidecar may only claim an offset once its bytes are on disk, so
+    the record must not be a separate step that a cancellation can skip.
+    """
+    write_at(fd, data, offset)
+    if record is not None:
+        record(offset)
+
+
+async def _offload_write(loop, executor, fd: int, data: bytes, offset: int, record=None, pending=None) -> None:
+    """Write one download chunk off the event-loop thread.
+
+    A 1 MiB write to a slow disk blocks the loop for the whole syscall and
+    stalls every other session and handler; the read-ahead budget already
+    bounds how many writes may be in flight, so the executor cannot run away.
+    When *pending* is given the in-flight future is tracked there, so the
+    caller can await it before closing the file or sidecar underneath it.
+    """
+    if loop is None:
+        loop = asyncio.get_running_loop()
+
+    if record is None and pending is None:
+        await loop.run_in_executor(executor, write_at, fd, data, offset)
+        return
+
+    fut = asyncio.ensure_future(
+        loop.run_in_executor(executor, _write_and_record, fd, data, offset, record)
+    )
+    if pending is not None:
+        pending.add(fut)
+        fut.add_done_callback(pending.discard)
+    # shield: cancelling the worker must not detach an in-flight write from
+    # *pending* - the thread keeps running and the record must still land
+    await asyncio.shield(fut)
+
+
+async def _offload_move(client, src: str, dst: str) -> None:
+    """Rename a finished temp file off the event-loop thread."""
+    loop = client.loop or asyncio.get_running_loop()
+    await loop.run_in_executor(client.executor, shutil.move, src, dst)
 
 
 _resolved_download_dirs: "dict[str, str]" = {}
@@ -608,6 +666,10 @@ class Client(Methods):
     MEDIA_SESSION_REAP_INTERVAL = 60
 
     MAX_READ_AHEAD_CHUNKS = int(os.environ.get("VEKGRAM_MAX_READ_AHEAD", 64))
+    # chunks resident in memory while their offloaded disk write is in flight;
+    # write-mode downloads count against this tighter budget instead of the
+    # read-ahead one, so 1 MiB parts are not held across executor round-trips
+    MAX_DISK_WRITE_CHUNKS = int(os.environ.get("VEKGRAM_MAX_DISK_WRITE_CHUNKS", 24))
 
     DOWNLOAD_POOL_SIZE = 4  # fallback default
     MEDIA_POOL_CAP = 16
@@ -831,6 +893,10 @@ class Client(Methods):
     @property
     def read_ahead_slots(self) -> asyncio.Semaphore:
         return transfer_budget(self.MAX_READ_AHEAD_CHUNKS)
+
+    @property
+    def disk_write_slots(self) -> asyncio.Semaphore:
+        return transfer_budget(self.MAX_DISK_WRITE_CHUNKS)
 
     @property
     def loop(self) -> asyncio.AbstractEventLoop:
@@ -1767,7 +1833,9 @@ class Client(Methods):
             else:
                 file.close()
                 file_path = os.path.splitext(temp_file_path)[0]
-                shutil.move(temp_file_path, file_path)
+                # the rename of a multi-GiB temp file can block on a slow disk;
+                # it happens once per download, but the loop should not pay for it
+                await _offload_move(self, temp_file_path, file_path)
                 try:
                     os.remove(temp_file_path + ".parts")
                 except OSError:
@@ -1897,9 +1965,15 @@ class Client(Methods):
                 _resume = _resume if _write_mode else None
                 data_ready = asyncio.Event()
                 buffer_slots = ReadAhead(self.read_ahead_slots)
+                # write-mode downloads draw from the tighter disk budget: a
+                # chunk stays resident until its offloaded pwrite completes
+                disk_slots = ReadAhead(self.disk_write_slots)
                 received = {}
                 work = asyncio.Queue()
                 tasks = []
+                # chunk writes offloaded to the executor; awaited before the
+                # generator exits so no write/record is lost on cancellation
+                _pending_writes = set()
                 _done_count = 0
                 _total_chunks = 0
                 _getfile_rate = AdaptiveBucket(
@@ -1914,13 +1988,16 @@ class Client(Methods):
 
                 async def _worker(session):
                     nonlocal _done_count, _dl_flood_until, _dl_flood_warned
+                    # a chunk bound for disk stays resident until its offloaded
+                    # pwrite completes, so write-mode draws the tighter budget
+                    slots = disk_slots if _write_mode else buffer_slots
                     while True:
-                        await buffer_slots.acquire()
+                        await slots.acquire()
 
                         try:
                             offset = work.get_nowait()
                         except asyncio.QueueEmpty:
-                            buffer_slots.release()
+                            slots.release()
                             return
 
                         try:
@@ -1966,7 +2043,7 @@ class Client(Methods):
                                     )
                                     await asyncio.sleep(wait + flood_wait_jitter(amount))
                         except BaseException:
-                            buffer_slots.release()
+                            slots.release()
                             raise
 
                         _getfile_rate.on_success()
@@ -1974,10 +2051,11 @@ class Client(Methods):
                         r = None
 
                         if _write_mode:
-                            write_at(_write_fd, chunk_data, offset)
-                            buffer_slots.release()
-                            if _record is not None:
-                                _record(offset)
+                            # off the loop thread: a blocking pwrite would stall
+                            # every other session on a slow disk; the sidecar
+                            # record rides along inside the same unit
+                            await _offload_write(self.loop, self.executor, _write_fd, chunk_data, offset, record=_record, pending=_pending_writes)
+                            slots.release()
                         else:
                             received[offset] = chunk_data
 
@@ -2053,7 +2131,11 @@ class Client(Methods):
                     if started:
                         await asyncio.gather(*started, return_exceptions=True)
 
+                    if _pending_writes:
+                        await asyncio.gather(*list(_pending_writes), return_exceptions=True)
+
                     buffer_slots.release_all()
+                    disk_slots.release_all()
 
                 _resumed_first = _resume is not None and offset_bytes in _resume
 
@@ -2085,11 +2167,15 @@ class Client(Methods):
 
                     try:
                         yield first_chunk
+                        if _write_file is not None and not _resumed_first:
+                            if _write_mode:
+                                # write at this chunk's offset, before it advances
+                                await _offload_write(self.loop, self.executor, _write_fd, first_chunk, offset_bytes, pending=_pending_writes)
+                            else:
+                                _write_file.seek(0)
+                                _write_file.write(first_chunk)
                         current += 1
                         offset_bytes += chunk_size
-                        if _write_file is not None and not _resumed_first:
-                            _write_file.seek(0)
-                            _write_file.write(first_chunk)
 
                         first_len = min(chunk_size, file_size) if _resumed_first else len(first_chunk)
                         first_chunk = None
@@ -2120,7 +2206,7 @@ class Client(Methods):
                                 return
                             yield chunk
                             if _write_file is not None:
-                                _write_file.write(chunk)
+                                await _offload_write(self.loop, self.executor, _write_file.fileno(), chunk, offset_bytes, pending=_pending_writes)
                             current += 1
                             offset_bytes += chunk_size
 
@@ -2188,7 +2274,12 @@ class Client(Methods):
                         for t in tasks:
                             if not t.done():
                                 t.cancel()
+                        if _pending_writes:
+                            # let writes already in the executor finish (and
+                            # record) before the file/sidecar are closed
+                            await asyncio.gather(*list(_pending_writes), return_exceptions=True)
                         buffer_slots.release_all()
+                        disk_slots.release_all()
 
                 elif isinstance(r, raw.types.upload.FileCdnRedirect):
                     await _drop_prefetch()
@@ -2311,14 +2402,15 @@ class Client(Methods):
 
                             async def _cdn_worker(sess):
                                 nonlocal _cdn_done, _cdn_flood_until, _cdn_flood_warned
+                                slots = disk_slots if _write_mode else buffer_slots
 
                                 while True:
-                                    await buffer_slots.acquire()
+                                    await slots.acquire()
 
                                     try:
                                         at = cdn_work.get_nowait()
                                     except asyncio.QueueEmpty:
-                                        buffer_slots.release()
+                                        slots.release()
                                         return
 
                                     try:
@@ -2411,14 +2503,12 @@ class Client(Methods):
 
                                         await self.loop.run_in_executor(self.crypto_executor, _check_all_hashes)
                                     except BaseException:
-                                        buffer_slots.release()
+                                        slots.release()
                                         raise
 
                                     if _write_mode:
-                                        write_at(_write_fd, decrypted_chunk, at)
-                                        buffer_slots.release()
-                                        if _record is not None:
-                                            _record(at)
+                                        await _offload_write(self.loop, self.executor, _write_fd, decrypted_chunk, at, record=_record, pending=_pending_writes)
+                                        slots.release()
                                     else:
                                         cdn_received[at] = decrypted_chunk
 
@@ -2488,6 +2578,8 @@ class Client(Methods):
                                 for t in cdn_tasks:
                                     if not t.done():
                                         t.cancel()
+                                if _pending_writes:
+                                    await asyncio.gather(*list(_pending_writes), return_exceptions=True)
                             return
 
                         while True:
@@ -2597,6 +2689,7 @@ class Client(Methods):
                         if cdn_tasks:
                             await asyncio.gather(*cdn_tasks, return_exceptions=True)
                             buffer_slots.release_all()
+                            disk_slots.release_all()
                         else:
                             for _t in list(_report_tasks):
                                 if not _t.done():
