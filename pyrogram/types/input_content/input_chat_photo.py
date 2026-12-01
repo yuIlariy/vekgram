@@ -33,8 +33,14 @@ class InputChatPhoto(Object):
     - :obj:`~pyrogram.types.InputChatPhotoPrevious`
     - :obj:`~pyrogram.types.InputChatPhotoStatic`
     - :obj:`~pyrogram.types.InputChatPhotoAnimation`
+
+    .. note::
+
+        There is no sticker variant: TL layer 234 defines only
+        ``inputChatPhotoEmpty``, ``inputChatUploadedPhoto`` and
+        ``inputChatPhoto``, so a chat photo cannot be set from a sticker over
+        MTProto.
     """
-    # TODO: Add InputChatPhotoSticker variant
 
     def __init__(
         self,
