@@ -404,6 +404,7 @@ class HybridStorage(Storage):
         try:
             stored = await fetch(peer_id)
         except Exception:
+            log.debug("Backend peer fetch failed for %s", peer_id, exc_info=True)
             return
 
         if stored is not None:

@@ -535,7 +535,7 @@ class Dispatcher:
                     except asyncio.CancelledError:
                         pass
                 except Exception:
-                    pass
+                    log.debug("Handler worker ended with an error during stop", exc_info=True)
 
             # a sentinel a cancelled worker never took retires a worker of the
             # next generation the instant it starts, and parsed updates left

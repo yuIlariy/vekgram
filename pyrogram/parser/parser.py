@@ -24,6 +24,11 @@ from .html import HTML
 from .markdown import Markdown
 
 
+# characters that can start any markdown/html markup; text without any of them
+# cannot produce an entity, so the scanners are skipped entirely
+_PLAIN_TEXT_MARKERS = frozenset("*_~`|>-[](<&")
+
+
 class Parser:
     def __init__(self, client: Optional["pyrogram.Client"]):
         self.client = client
@@ -38,6 +43,11 @@ class Parser:
                 mode = self.client.parse_mode
             else:
                 mode = enums.ParseMode.DEFAULT
+
+        if mode in (enums.ParseMode.DEFAULT, enums.ParseMode.MARKDOWN, enums.ParseMode.HTML):
+            if not _PLAIN_TEXT_MARKERS.intersection(text):
+                # plain text: both scanners would come back empty anyway
+                return {"message": text, "entities": None}
 
         if mode == enums.ParseMode.DEFAULT:
             return await self.markdown.parse(text)
