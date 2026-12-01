@@ -1391,14 +1391,18 @@ async def test_the_transfer_budget_is_shared_between_clients():
     )
 
 
-async def test_a_disk_download_also_draws_on_the_budget(tmp_path):
+async def test_a_disk_download_draws_on_the_shared_disk_budget(tmp_path):
     from .e2e import CHUNK, FakeDC, document, make_client
 
     file_size = 40 * CHUNK
     dc = FakeDC(file_size, step=0.0005)
     client = make_client(dc, "diskbudget")
-    budget = client.read_ahead_slots
+    # disk-bound chunks stay resident until their offloaded pwrite completes,
+    # so write-mode draws the tighter disk-write budget, shared client-wide
+    budget = client.disk_write_slots
+    read_ahead = client.read_ahead_slots
     before = budget._value
+    ra_before = read_ahead._value
     low = [before]
 
     async def watch():
@@ -1416,10 +1420,14 @@ async def test_a_disk_download_also_draws_on_the_budget(tmp_path):
     await asyncio.gather(watcher, return_exceptions=True)
 
     assert low[0] < before, (
-        "writing straight to disk never touched the shared budget, so fifteen "
-        "clients downloading to disk are bounded only per session"
+        "writing straight to disk never touched the shared disk-write budget, so "
+        "fifteen clients downloading to disk hold unbounded resident chunks"
     )
     assert budget._value == before
+    assert read_ahead._value == ra_before, (
+        "write-mode downloads must not consume read-ahead slots; those are for "
+        "streaming, where chunks are held in memory by design"
+    )
 
 
 async def test_clients_share_one_handler_thread_pool():
