@@ -784,3 +784,43 @@ def test_a_media_block_without_media_is_refused():
     ):
         with pytest.raises(ValueError):
             block(**kwargs)
+
+
+async def test_plain_text_never_enters_the_markup_scanners(monkeypatch):
+    import pyrogram.parser.html as html_mod
+    import pyrogram.parser.markdown as md_mod
+    from pyrogram.parser.parser import Parser
+
+    md_calls = []
+    html_calls = []
+
+    orig_quotes = md_mod.Markdown._quotes_to_html
+    orig_html_parse = html_mod.HTML.parse
+
+    monkeypatch.setattr(
+        md_mod.Markdown, "_quotes_to_html",
+        classmethod(lambda cls, text: md_calls.append(text) or orig_quotes(text)),
+    )
+
+    async def spy_html(self, text):
+        html_calls.append(text)
+        return await orig_html_parse(self, text)
+
+    monkeypatch.setattr(html_mod.HTML, "parse", spy_html)
+
+    parser = Parser(None)
+    result = await parser.parse("just plain words, nothing else")
+
+    assert result == {"message": "just plain words, nothing else", "entities": None}
+    assert not md_calls and not html_calls, "plain text must skip both scanners"
+
+
+async def test_markup_text_still_enters_the_scanners():
+    from pyrogram.parser.parser import Parser
+
+    parser = Parser(None)
+    result = await parser.parse("**bold** and [a link](https://vekgram.com)")
+
+    assert result["entities"], "markup must still be parsed"
+    kinds = {type(e).__name__ for e in result["entities"]}
+    assert any("Bold" in k for k in kinds), f"expected a bold entity in {kinds}"

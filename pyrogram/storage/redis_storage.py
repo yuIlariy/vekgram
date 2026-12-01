@@ -99,6 +99,7 @@ class RedisStorage(RemoteStorage):
             config = await self._redis.config_get("maxmemory-policy")
             policy = _decode(config.get("maxmemory-policy") or config.get(b"maxmemory-policy"))
         except Exception:
+            log.debug("Could not read the Redis maxmemory-policy", exc_info=True)
             return
 
         if policy and policy != "noeviction":
