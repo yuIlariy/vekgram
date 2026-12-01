@@ -22,6 +22,8 @@ import io
 import os
 import pathlib
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from types import SimpleNamespace
 
@@ -66,6 +68,11 @@ class FakeClient:
         self._media_pool_demand = {}
         self.me = SimpleNamespace(is_bot=True, is_premium=False)
         self.session = FakeSession(chunks)
+        try:
+            self.loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self.loop = None
+        self.executor = ThreadPoolExecutor(4, thread_name_prefix="FakeIO")
 
     async def get_session(self, dc_id, is_media=False):
         return self.session
@@ -109,6 +116,102 @@ async def test_unknown_size_download_is_written(tmp_path, chunks):
 async def test_known_size_download_is_written(tmp_path):
     data = b"x" * 2048
     assert await download(tmp_path, [data], len(data)) == data
+
+
+async def test_download_chunk_writes_leave_the_event_loop_thread(tmp_path, monkeypatch):
+    # a blocking 1 MiB pwrite on the loop stalls every other session on a slow
+    # disk; chunk writes must run on the IO executor instead
+    import pyrogram.client as client_mod
+
+    loop_thread = threading.get_ident()
+    write_threads = set()
+    real_write_at = client_mod.write_at
+
+    def spy_write_at(fd, data, offset):
+        write_threads.add(threading.get_ident())
+        return real_write_at(fd, data, offset)
+
+    monkeypatch.setattr(client_mod, "write_at", spy_write_at)
+
+    data = b"y" * CHUNK + b"z" * 512
+    content = await download(tmp_path, [b"y" * CHUNK, b"z" * 512], len(data))
+
+    assert content == data
+    assert write_threads, "no chunk write was recorded"
+    assert write_threads != {loop_thread}, "chunk writes ran on the event-loop thread"
+
+
+async def test_get_file_records_a_resume_offset_only_after_its_write(tmp_path, monkeypatch):
+    # the resume sidecar may only claim an offset once its bytes are on disk
+    import pyrogram.client as client_mod
+
+    events = []
+    real_write_at = client_mod.write_at
+
+    def spy_write_at(fd, data, offset):
+        events.append(("write", offset))
+        try:
+            return real_write_at(fd, data, offset)
+        finally:
+            events.append(("written", offset))
+
+    monkeypatch.setattr(client_mod, "write_at", spy_write_at)
+
+    def spy_record(offset):
+        events.append(("record", offset))
+
+    client = FakeClient([b"a" * CHUNK, b"b" * 100])
+    target = tmp_path / "out.bin"
+    with open(target, "w+b") as f:
+        f.truncate(CHUNK + 100)
+        async for _ in client.get_file(
+            file_id(), CHUNK + 100, 0, 0, _write_file=f, _record=spy_record
+        ):
+            pass
+
+    writes = sorted(o for kind, o in events if kind == "write")
+    written = sorted(o for kind, o in events if kind == "written")
+    records = [o for kind, o in events if kind == "record"]
+    assert writes == written == [0, CHUNK]
+    assert records == [CHUNK]
+    assert events.index(("written", CHUNK)) < events.index(("record", CHUNK))
+
+
+def test_write_at_serializes_the_lseek_write_fallback(monkeypatch, tmp_path):
+    # without os.pwrite (Windows) the seek+write pair shares the fd offset;
+    # parallel executor writes must hold the fallback lock or they interleave
+    import pyrogram.client as client_mod
+
+    monkeypatch.setattr(client_mod, "_pwrite", None)
+    fd = os.open(str(tmp_path / "f.bin"), os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        held = []
+        real_write = os.write
+
+        def spy_write(write_fd, view):
+            if write_fd == fd:
+                held.append(client_mod._write_fallback_lock.locked())
+            return real_write(write_fd, view)
+
+        monkeypatch.setattr(os, "write", spy_write)
+
+        threads = [
+            threading.Thread(target=client_mod.write_at, args=(fd, bytes([i]) * 4096, i * 4096))
+            for i in range(4)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert held and all(held), "lseek+write fallback ran without holding the lock"
+        with open(str(tmp_path / "f.bin"), "rb") as f:
+            content = f.read()
+        assert len(content) == 4 * 4096
+        for i in range(4):
+            assert content[i * 4096:(i + 1) * 4096] == bytes([i]) * 4096
+    finally:
+        os.close(fd)
 
 
 class ShortAfterFirstSession(FakeSession):
