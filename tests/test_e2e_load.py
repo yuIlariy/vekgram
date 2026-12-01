@@ -377,3 +377,81 @@ async def test_upload_memory_does_not_grow_with_the_file(tmp_path):
         f"a 4x larger file took memory from {low.peak_mib:.0f} to "
         f"{high.peak_mib:.0f} MiB, so the upload window tracks the file size"
     )
+
+
+# ------------------------------------------- throughput vs the pacer rate
+#
+# FakeDC with FAST step models a ~2000 MiB/s link, so the only binder in these
+# tests is the per-transfer adaptive pacer: rate/s == MiB/s for 1 MiB download
+# chunks, and 2x that for 512 KiB upload parts.
+
+
+async def test_a_bot_download_sustains_double_the_old_rate(tmp_path):
+    # bot default is now 64 rps x 1 MiB: a 256 MiB file takes ~4 s. The old
+    # 32 rps default needed ~8 s, so this bound fails on the old tier.
+    size = 256 * CHUNK
+    dc = FakeDC(size, step=FAST)
+    client = make_client(dc, bot=True)
+
+    started = time.monotonic()
+    await asyncio.wait_for(download_to(client, size, tmp_path / "big.bin"), timeout=30)
+    elapsed = time.monotonic() - started
+
+    assert dc.served == size // CHUNK
+    assert elapsed < (size // CHUNK) / 64 * 1.6, (
+        f"{elapsed:.2f}s for {size // CHUNK} chunks at the 64 rps bot tier "
+        f"(~4 s expected); the old 32 rps tier needs ~8 s"
+    )
+
+
+async def test_a_bot_upload_sustains_double_the_old_rate(tmp_path):
+    # bot default is now 128 parts/s x 512 KiB (~64 MiB/s): 256 parts take ~2 s.
+    # The old 64 parts/s needed ~4 s.
+    size = 128 * CHUNK
+    dc = FakeDC(size, step=FAST)
+    client = make_client(dc, bot=True)
+    await client.storage.open()
+    path = tmp_path / "up.bin"
+    path.write_bytes(b"x" * size)
+
+    started = time.monotonic()
+    await asyncio.wait_for(client.save_file(str(path)), timeout=30)
+    elapsed = time.monotonic() - started
+
+    assert dc.served == size // UPLOAD_PART
+    assert elapsed < (size // UPLOAD_PART) / 128 * 1.6, (
+        f"{elapsed:.2f}s for {size // UPLOAD_PART} parts at the 128 rps bot tier "
+        f"(~2 s expected); the old 64 rps tier needs ~4 s"
+    )
+
+
+class FloodOnceDC(FakeDC):
+    """Answers FLOOD_WAIT_1 for the first `floods` GetFile calls, then serves."""
+
+    def __init__(self, *args, floods=8, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.remaining_floods = floods
+
+    def _answer(self, query):
+        from pyrogram import raw
+        from pyrogram.errors import FloodWait
+
+        inner = getattr(query, "query", query)
+        if isinstance(inner, raw.functions.upload.GetFile) and self.remaining_floods > 0:
+            self.remaining_floods -= 1
+            raise FloodWait(value=1, rpc_name="upload.GetFile")
+        return super()._answer(query)
+
+
+async def test_a_flooded_download_still_finishes_and_every_chunk_is_served(tmp_path):
+    # floods must be absorbed by the staggered gate + pacer backoff, not retried
+    # in lockstep and not dropped: every flooded chunk is re-requested and served
+    size = 64 * CHUNK
+    dc = FloodOnceDC(size, step=FAST, floods=8)
+    client = make_client(dc, bot=True)
+
+    await asyncio.wait_for(download_to(client, size, tmp_path / "f.bin"), timeout=30)
+
+    assert dc.remaining_floods == 0
+    assert dc.served == size // CHUNK
+    assert (tmp_path / "f.bin").stat().st_size == size

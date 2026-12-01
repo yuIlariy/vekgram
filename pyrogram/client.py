@@ -353,32 +353,33 @@ def progress_due(sent: int, file_size: int, last_reported: int, chunk_size: int)
 def _download_tier_params(is_bot: bool, is_premium: bool) -> tuple:
     """Per-account download tier: (pool sessions, workers per session, GetFile rate/s, burst).
 
-    Bots start at double the old defaults: the adaptive pacer backs the rate
-    off on every FLOOD_WAIT and the session flood gate staggers retries, so a
-    fast start is self-regulating - the server slows the transfer down
-    gracefully instead of being herd-retried into another flood.
+    Each chunk is 1 MiB, so the rate in requests/s is also the ceiling in MiB/s.
+    Defaults are sized for roughly double the previously typical ~19 MB/s: the
+    adaptive pacer backs the rate off on every FLOOD_WAIT and the session flood
+    gate staggers retries, so a fast start is self-regulating - the server slows
+    the transfer down gracefully instead of being herd-retried into another flood.
     """
     if is_bot:
         return (
-            int(os.environ.get("VEKGRAM_DL_POOL_BOT", 6)),
-            int(os.environ.get("VEKGRAM_DL_WORKERS_BOT", 4)),
-            int(os.environ.get("VEKGRAM_DL_RATE_BOT", 32)),
-            int(os.environ.get("VEKGRAM_DL_BURST_BOT", 16)),
+            int(os.environ.get("VEKGRAM_DL_POOL_BOT", 8)),
+            int(os.environ.get("VEKGRAM_DL_WORKERS_BOT", 6)),
+            int(os.environ.get("VEKGRAM_DL_RATE_BOT", 64)),
+            int(os.environ.get("VEKGRAM_DL_BURST_BOT", 32)),
         )
     if is_premium:
         return (
-            int(os.environ.get("VEKGRAM_DL_POOL_PREMIUM", 6)),
-            int(os.environ.get("VEKGRAM_DL_WORKERS_PREMIUM", 4)),
+            int(os.environ.get("VEKGRAM_DL_POOL_PREMIUM", 10)),
+            int(os.environ.get("VEKGRAM_DL_WORKERS_PREMIUM", 6)),
             int(os.environ.get("VEKGRAM_DL_RATE_PREMIUM", 150)),
-            int(os.environ.get("VEKGRAM_DL_BURST_PREMIUM", 35)),
+            int(os.environ.get("VEKGRAM_DL_BURST_PREMIUM", 48)),
         )
-    # plain users start at the old default rate; the adaptive pacer backs the
-    # rate off on every FLOOD_WAIT, so a faster start is self-regulating
+    # plain users get double the old default rate too; the adaptive pacer backs
+    # the rate off on every FLOOD_WAIT, so a faster start is self-regulating
     return (
-        int(os.environ.get("VEKGRAM_DL_POOL_USER", 5)),
-        int(os.environ.get("VEKGRAM_DL_WORKERS_USER", 3)),
-        int(os.environ.get("VEKGRAM_DL_RATE_USER", 16)),
-        int(os.environ.get("VEKGRAM_DL_BURST_USER", 16)),
+        int(os.environ.get("VEKGRAM_DL_POOL_USER", 6)),
+        int(os.environ.get("VEKGRAM_DL_WORKERS_USER", 4)),
+        int(os.environ.get("VEKGRAM_DL_RATE_USER", 32)),
+        int(os.environ.get("VEKGRAM_DL_BURST_USER", 24)),
     )
 
 

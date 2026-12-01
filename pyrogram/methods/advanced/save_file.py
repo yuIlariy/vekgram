@@ -47,19 +47,21 @@ MAX_RETRIES = 16
 STALL_TIMEOUT = int(os.environ.get("VEKGRAM_UPLOAD_STALL_TIMEOUT", 300))
 READ_BUFFER = 4 * 1024 * 1024
 MAX_BATCH = 4 * 1024 * 1024
-PACER_BURST = 16
+PACER_BURST = 32
 
 
 def _upload_tier_params(is_bot: bool, is_premium: bool) -> tuple:
     """Per-account upload tier: (SaveFilePart rate/s, session pool size).
 
-    Bots start at double the old rate: every flood now backs the pacer off
-    and staggers the retrying workers, so a fast start is self-regulating.
+    Each part is 512 KiB, so the rate in parts/s is twice the ceiling in MiB/s.
+    Defaults are sized for roughly double the previously typical ~19 MB/s: every
+    flood backs the pacer off and staggers the retrying workers, so a fast start
+    is self-regulating.
     """
     if is_bot:
         return (
-            int(os.environ.get("VEKGRAM_UPLOAD_RATE_BOT", 64)),
-            min(int(os.environ.get("VEKGRAM_UPLOAD_POOL_BOT", 10)), POOL_SIZE),
+            int(os.environ.get("VEKGRAM_UPLOAD_RATE_BOT", 128)),
+            min(int(os.environ.get("VEKGRAM_UPLOAD_POOL_BOT", 14)), POOL_SIZE),
         )
     if is_premium:
         return (
@@ -67,7 +69,7 @@ def _upload_tier_params(is_bot: bool, is_premium: bool) -> tuple:
             min(int(os.environ.get("VEKGRAM_UPLOAD_POOL_PREMIUM", 14)), POOL_SIZE),
         )
     return (
-        int(os.environ.get("VEKGRAM_UPLOAD_RATE_USER", 32)),
+        int(os.environ.get("VEKGRAM_UPLOAD_RATE_USER", 64)),
         min(int(os.environ.get("VEKGRAM_UPLOAD_POOL_USER", 12)), POOL_SIZE),
     )
 

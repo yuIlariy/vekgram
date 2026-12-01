@@ -146,11 +146,13 @@ is adaptive too: it backs off on every flood and ramps back up on success, like 
 download pacer.
 
 Download tiers (``VEKGRAM_DL_POOL_*``, ``VEKGRAM_DL_WORKERS_*``, ``VEKGRAM_DL_RATE_*``,
-``VEKGRAM_DL_BURST_*``) default to 6 sessions / 4 workers / 32 rps / 16 burst for bots,
-6 / 4 / 150 / 35 for premium users and 5 / 3 / 16 / 16 for plain users; upload tiers
-(``VEKGRAM_UPLOAD_RATE_*``, ``VEKGRAM_UPLOAD_POOL_*``) default to 64 rps / 10 sessions for
-bots, 300 / 14 for premium and 32 / 12 for users. All are self-regulating: the pacers back
-off on floods, so raising them is safe.
+``VEKGRAM_DL_BURST_*``) default to 8 sessions / 6 workers / 64 rps / 32 burst for bots,
+10 / 6 / 150 / 48 for premium users and 6 / 4 / 32 / 24 for plain users; upload tiers
+(``VEKGRAM_UPLOAD_RATE_*``, ``VEKGRAM_UPLOAD_POOL_*``) default to 128 rps / 14 sessions for
+bots, 300 / 14 for premium and 64 / 12 for users. Since a download chunk is 1 MiB and an
+upload part is 512 KiB, the bot defaults cap a single transfer at ~64 MiB/s down and
+~64 MiB/s up — roughly double the ~19 MB/s the old defaults sustained. All are
+self-regulating: the pacers back off on floods, so raising them is safe.
 
 Media and CDN pool sessions ping every ``VEKGRAM_MEDIA_PING_INTERVAL`` (30) seconds instead
 of every 5: a dozen pooled file connections do not need a 5 s keepalive each. The main session
