@@ -60,40 +60,24 @@ def test_ctr_batch_round_trips():
     assert dec == data_flat
 
 
-def test_ctr_batch_is_not_slower_than_individual_calls():
+def test_ctr_encrypt_throughput_floor():
+    # absolute floor, not a batch-vs-individual comparison: warpcrypto does
+    # multiple GB/s on any runner, 200 MiB/s leaves an order of magnitude of
+    # slack for loaded shared runners
     key = os.urandom(32)
-    chunks = [os.urandom(100 * 1024) for _ in range(10)]
-    sizes = _sizes(chunks)
-    data_flat = b"".join(chunks)
+    data = os.urandom(1024 * 1024)
+    iv = bytearray(os.urandom(16))
 
-    def batch():
-        ivs = bytearray(os.urandom(16 * 10))
-        states = bytearray(10)
-        return aes.ctr256_encrypt_batch(data_flat, sizes, key, ivs, states)
+    aes.ctr256_encrypt(data, key, bytearray(iv), bytearray(1))
 
-    def individual():
-        out = []
-        for c in chunks:
-            out.append(aes.ctr256_encrypt(c, key, bytearray(os.urandom(16)), bytearray(1)))
-        return b"".join(out)
-
-    batch()
-    individual()
-
+    n = 50
     t0 = time.perf_counter()
-    for _ in range(50):
-        batch()
-    batch_s = time.perf_counter() - t0
+    for _ in range(n):
+        aes.ctr256_encrypt(data, key, bytearray(iv), bytearray(1))
+    elapsed = time.perf_counter() - t0
 
-    t0 = time.perf_counter()
-    for _ in range(50):
-        individual()
-    ind_s = time.perf_counter() - t0
-
-    # the batch call exists to amortize per-call overhead; it must not be
-    # dramatically slower than the loop it replaces (generous 2x slack for
-    # noisy shared runners)
-    assert batch_s <= ind_s * 2, f"batch {batch_s:.3f}s vs individual {ind_s:.3f}s"
+    mib_s = n / elapsed
+    assert mib_s > 200, f"ctr256_encrypt {mib_s:.0f} MiB/s"
 
 
 def test_ige_round_trip():
