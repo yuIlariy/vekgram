@@ -791,3 +791,167 @@ body::before {
     border-bottom: 1px solid var(--color-border);
     box-shadow: 0 1px 0 var(--vekgram-blue-soft);
 }
+
+/* --- Landing page (index) --- */
+
+.vg-hero {
+    margin: 0 0 1.5rem;
+    padding: 2.2rem 2rem 1.8rem;
+    border: 1px solid var(--color-border);
+    border-radius: calc(var(--border-radius) * 1.6);
+    background:
+        radial-gradient(1200px 300px at 15% -10%, var(--vekgram-blue-soft), transparent 60%),
+        var(--color-background-secondary);
+}
+
+.vg-hero-badge {
+    display: inline-block;
+    padding: 0.3rem 0.8rem;
+    margin-bottom: 0.9rem;
+    font-size: 0.8rem;
+    border-radius: 999px;
+    border: 1px solid var(--color-guilabel-border);
+    background: var(--color-guilabel-background);
+    color: var(--color-foreground-primary);
+}
+
+.vg-hero h1 {
+    margin: 0 0 0.4rem;
+    font-size: 3.2rem;
+    line-height: 1.05;
+    letter-spacing: -0.03em;
+    background: linear-gradient(120deg, var(--vekgram-blue), var(--vekgram-indigo));
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+}
+
+.vg-tagline {
+    margin: 0 0 1.1rem;
+    font-size: 1.15rem;
+    max-width: 42em;
+    color: var(--color-foreground-primary);
+}
+
+.vg-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+}
+
+.vg-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.28rem 0.75rem;
+    font-size: 0.8rem;
+    font-weight: 600;
+    border-radius: 999px;
+    border: 1px solid var(--color-border);
+    background: var(--color-background-primary);
+    color: var(--color-foreground-primary);
+    text-decoration: none;
+}
+
+.vg-badge code {
+    font-size: 0.78rem;
+}
+
+.vg-badge-link:hover {
+    border-color: var(--color-brand-primary);
+    color: var(--color-link);
+}
+
+div.highlight.vg-install,
+div.highlight.vg-hero-code {
+    margin: 0 0 1.25rem;
+    border-radius: var(--border-radius);
+}
+
+.vg-section-title {
+    margin: 2.2rem 0 0.4rem;
+    padding-bottom: 0.4rem;
+    border-bottom: 1px solid var(--color-border);
+    font-size: 1.45rem;
+    letter-spacing: -0.01em;
+    color: var(--color-title);
+}
+
+.vg-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+    gap: 0.9rem;
+    margin: 1rem 0 0.5rem;
+}
+
+.vg-card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    padding: 1rem 1.1rem;
+    border: 1px solid var(--color-border);
+    border-radius: var(--border-radius);
+    background: var(--color-background-secondary);
+    color: var(--color-foreground-primary);
+    text-decoration: none;
+    transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.vg-card:hover {
+    transform: translateY(-2px);
+    border-color: var(--color-brand-primary);
+    box-shadow: 0 6px 18px rgba(37, 99, 235, 0.12);
+    color: var(--color-foreground-primary);
+}
+
+.vg-card h3 {
+    margin: 0;
+    font-size: 1.02rem;
+    color: var(--color-title);
+}
+
+.vg-card p {
+    margin: 0;
+    font-size: 0.9rem;
+    line-height: 1.55;
+    opacity: 0.88;
+}
+
+.vg-card-cta {
+    margin-top: auto;
+    padding-top: 0.35rem;
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--color-link);
+}
+
+.vg-card:hover .vg-card-cta {
+    color: var(--color-link-hover);
+}
+
+@media (max-width: 40em) {
+    .vg-hero {
+        padding: 1.4rem 1.1rem 1.2rem;
+    }
+    .vg-hero h1 {
+        font-size: 2.3rem;
+    }
+    .vg-tagline {
+        font-size: 1rem;
+    }
+}
+
+/* --- Sidebar brand version badge --- */
+
+.sidebar-brand {
+    flex-wrap: wrap;
+}
+
+.sidebar-version {
+    padding: 0.1rem 0.5rem;
+    font-size: 0.72rem;
+    font-weight: 700;
+    border-radius: 999px;
+    border: 1px solid var(--color-guilabel-border);
+    background: var(--color-guilabel-background);
+    color: var(--color-brand-primary);
+}

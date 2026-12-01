@@ -16,7 +16,7 @@ Full documentation: [vekgram.com](https://vekgram.com/)
 
 </div>
 
-vekgram is a **drop-in replacement** for Pyrogram, with access to the latest Telegram features including **Gifts, Stories, Topics, Business Accounts**, and more. Import `vekgram`; `from pyrogram import ...` still resolves to the same module rather than a second copy of it, so an existing Pyrogram codebase runs unchanged.
+vekgram is a **drop-in replacement** for Pyrogram, with access to the latest Telegram features including **Gifts, Stories, Topics, Business Accounts**, and more. Import `vekgram`; `from pyrogram import ...` still resolves to the same module rather than a second copy of it, so an existing Pyrogram codebase runs unchanged. Coming from Pyrogram or wzgram? Read the [migration guide](https://vekgram.com/topics/migration/).
 
 ```python
 from vekgram import Client, filters
