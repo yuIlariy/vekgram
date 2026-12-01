@@ -526,3 +526,28 @@ def test_secure_encrypted_and_temp_unique_ids_round_trip():
     assert doc[4:] == sec[4:]
     assert struct.unpack("<i", doc[:4])[0] == FileUniqueType.DOCUMENT
     assert struct.unpack("<i", sec[:4])[0] == FileUniqueType.SECURE
+
+
+def test_file_id_decode_caches_the_raw_base64_rle_pass():
+    from pyrogram.file_id import FileId, FileType, FileUniqueId
+
+    fid = FileId(file_type=FileType.DOCUMENT, dc_id=2, media_id=1, access_hash=1).encode()
+    FileId._decode_raw.cache_clear()
+
+    a = FileId.decode(fid)
+    b = FileId.decode(fid)
+
+    assert a is not b, "each decode still returns its own FileId object"
+    assert (a.file_type, a.dc_id, a.media_id) == (b.file_type, b.dc_id, b.media_id)
+    assert FileId._decode_raw.cache_info().hits >= 1, "the second decode must hit the cache"
+
+    fuid = FileUniqueId(file_unique_type=FileUniqueId.Type.DOCUMENT if hasattr(FileUniqueId, "Type") else None, media_id=1).encode() if False else None
+    # FileUniqueId: encode one properly
+    from pyrogram.file_id import FileUniqueType
+    fu = FileUniqueId(file_unique_type=FileUniqueType.DOCUMENT, media_id=7)
+    s = fu.encode()
+    FileUniqueId._decode_raw.cache_clear()
+    x = FileUniqueId.decode(s)
+    y = FileUniqueId.decode(s)
+    assert x is not y and x.media_id == y.media_id == 7
+    assert FileUniqueId._decode_raw.cache_info().hits >= 1

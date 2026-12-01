@@ -17,6 +17,7 @@
 #  along with Pyrogram.  If not, see <http://www.gnu.org/licenses/>.
 
 import base64
+import functools
 import logging
 import struct
 from enum import IntEnum
@@ -204,6 +205,13 @@ class FileId:
         self.sticker_set_version = sticker_set_version
 
     @staticmethod
+    @functools.lru_cache(maxsize=8192)
+    def _decode_raw(file_id: str) -> bytes:
+        # the base64 + RLE pass is the bulk of a decode and is a pure function
+        # of the string; the parsed FileId is still built fresh per call
+        return rle_decode(b64_decode(file_id))
+
+    @staticmethod
     def decode(file_id: str):
         try:
             return FileId._decode(file_id)
@@ -212,7 +220,7 @@ class FileId:
 
     @staticmethod
     def _decode(file_id: str):
-        decoded = rle_decode(b64_decode(file_id))
+        decoded = FileId._decode_raw(file_id)
 
         # region read version
         # File id versioning. Major versions lower than 4 don't have a minor version
@@ -456,6 +464,11 @@ class FileUniqueId:
         self.local_id = local_id
 
     @staticmethod
+    @functools.lru_cache(maxsize=8192)
+    def _decode_raw(file_unique_id: str) -> bytes:
+        return rle_decode(b64_decode(file_unique_id))
+
+    @staticmethod
     def decode(file_unique_id: str):
         try:
             return FileUniqueId._decode(file_unique_id)
@@ -464,7 +477,7 @@ class FileUniqueId:
 
     @staticmethod
     def _decode(file_unique_id: str):
-        buffer = BytesIO(rle_decode(b64_decode(file_unique_id)))
+        buffer = BytesIO(FileUniqueId._decode_raw(file_unique_id))
         file_unique_type, = struct.unpack("<i", buffer.read(4))
 
         try:
