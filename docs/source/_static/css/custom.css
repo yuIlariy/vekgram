@@ -5,58 +5,64 @@
 }
 
 :root {
-    --border-radius: 0;
-    --color-brand-primary: #1a1a1a;
-    --color-brand-content: #2d2d2d;
-    --color-foreground-primary: #1a1a1a;
+    --border-radius: 10px;
+    --vekgram-blue: #2563eb;
+    --vekgram-indigo: #312e81;
+    --vekgram-blue-soft: #eef3fe;
+    --color-brand-primary: #2563eb;
+    --color-brand-content: #312e81;
+    --color-foreground-primary: #1e293b;
     --color-background-primary: #ffffff;
-    --color-background-secondary: #f8f8f8;
-    --color-admonition-background: #f4f4f4;
-    --color-table-border: #d0d0d0;
-    --color-background-border: #d0d0d0;
-    --color-guilabel-background: #f4f4f4;
-    --color-guilabel-border: #d0d0d0;
-    --color-admonition-title--note: #1a1a1a;
-    --color-admonition-title-background--note: #ebebeb;
-    --color-admonition-title--seealso: #1a1a1a;
-    --color-admonition-title-background--seealso: #ebebeb;
-    --color-admonition-title: #1a1a1a;
-    --color-admonition-title-background: #ebebeb;
-    --color-border: #d0d0d0;
-    --color-button: #f4f4f4;
-    --color-background-highlight: #f4f4f4;
-    --color-title: #000000;
-    --color-link: #1a1a1a;
-    --color-link-hover: #666666;
-    --color-strong: #000000;
+    --color-background-secondary: #f5f8ff;
+    --color-admonition-background: #f5f8ff;
+    --color-table-border: #dbe4f0;
+    --color-background-border: #dbe4f0;
+    --color-guilabel-background: #eef3fe;
+    --color-guilabel-border: #c7d7f5;
+    --color-admonition-title--note: #1d4ed8;
+    --color-admonition-title-background--note: #e3ecfd;
+    --color-admonition-title--seealso: #1d4ed8;
+    --color-admonition-title-background--seealso: #e3ecfd;
+    --color-admonition-title: #1e293b;
+    --color-admonition-title-background: #eef3fe;
+    --color-border: #dbe4f0;
+    --color-button: #eef3fe;
+    --color-background-highlight: #f0f5ff;
+    --color-title: #0f172a;
+    --color-link: #2563eb;
+    --color-link-hover: #1e40af;
+    --color-strong: #0f172a;
     font-size: 16px;
     line-height: 1.7;
 }
 
 @media (prefers-color-scheme: dark) {
     body:not([data-theme=light]) {
-        --color-brand-primary: #cccccc;
-        --color-brand-content: #999999;
-        --color-foreground-primary: #cccccc;
-        --color-background-primary: #0d0d0d;
-        --color-background-secondary: #141414;
-        --color-admonition-background: #181818;
-        --color-table-border: #333333;
-        --color-guilabel-background: #181818;
-        --color-guilabel-border: #333333;
-        --color-admonition-title--note: #cccccc;
-        --color-admonition-title-background--note: #1a1a1a;
-        --color-admonition-title--seealso: #cccccc;
-        --color-admonition-title-background--seealso: #1a1a1a;
-        --color-admonition-title: #cccccc;
-        --color-admonition-title-background: #1a1a1a;
-        --color-border: #333333;
-        --color-button: #1a1a1a;
-        --color-background-highlight: #181818;
-        --color-title: #e0e0e0;
-        --color-link: #cccccc;
-        --color-link-hover: #999999;
-        --color-strong: #e0e0e0;
+        --vekgram-blue: #60a5fa;
+        --vekgram-indigo: #818cf8;
+        --vekgram-blue-soft: #16233f;
+        --color-brand-primary: #60a5fa;
+        --color-brand-content: #818cf8;
+        --color-foreground-primary: #cbd5e1;
+        --color-background-primary: #0b1120;
+        --color-background-secondary: #101a30;
+        --color-admonition-background: #101a30;
+        --color-table-border: #1e2c4a;
+        --color-guilabel-background: #16233f;
+        --color-guilabel-border: #24355c;
+        --color-admonition-title--note: #93c5fd;
+        --color-admonition-title-background--note: #14213c;
+        --color-admonition-title--seealso: #93c5fd;
+        --color-admonition-title-background--seealso: #14213c;
+        --color-admonition-title: #dbe4f5;
+        --color-admonition-title-background: #101a30;
+        --color-border: #1e2c4a;
+        --color-button: #16233f;
+        --color-background-highlight: #131f3a;
+        --color-title: #e6edf9;
+        --color-link: #60a5fa;
+        --color-link-hover: #93c5fd;
+        --color-strong: #e6edf9;
     }
 }
 
@@ -220,6 +226,10 @@ body::-webkit-scrollbar {
     display: inline-flex;
     gap: 0.04em;
     line-height: 1;
+    background: linear-gradient(120deg, var(--vekgram-blue), var(--vekgram-indigo));
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
 }
 
 .sidebar-brand-text a {
@@ -234,7 +244,8 @@ body::-webkit-scrollbar {
 
 .brand-char:hover {
     transform: translateY(-4px);
-    color: var(--color-link-hover);
+    color: var(--vekgram-blue);
+    -webkit-text-fill-color: var(--vekgram-blue);
 }
 
 @keyframes letterPop {
@@ -273,8 +284,11 @@ body::-webkit-scrollbar {
 }
 
 .sidebar-tree .current > .reference {
-    border-left: 2px solid var(--color-title);
+    border-left: 2px solid var(--vekgram-blue);
     font-weight: 600;
+    color: var(--color-link);
+    background-color: var(--vekgram-blue-soft);
+    border-radius: 0 6px 6px 0;
 }
 
 .sidebar-tree .toctree-l1 > .reference:hover {
@@ -353,8 +367,9 @@ body::-webkit-scrollbar {
 }
 
 .toc-tree li.scroll-current > .reference {
-    border-left-color: var(--color-title);
+    border-left-color: var(--vekgram-blue);
     font-weight: 600;
+    color: var(--color-link);
 }
 
 /* --- Headings --- */
@@ -377,7 +392,8 @@ h1:first-child, h2:first-child, h3:first-child {
 h1 {
     font-size: 2rem;
     font-weight: 700;
-    border-bottom: 2px solid var(--color-border);
+    border-bottom: 2px solid transparent;
+    border-image: linear-gradient(90deg, var(--vekgram-blue), var(--vekgram-indigo), transparent) 1;
     padding-bottom: 0.4rem;
     letter-spacing: -0.03em;
 }
@@ -421,12 +437,13 @@ article[role="main"] img {
 article p code.literal,
 li p code.literal {
     font-family: "Elms Sans", sans-serif;
-    background-color: var(--color-background-highlight);
+    background-color: var(--vekgram-blue-soft);
     border: 1px solid var(--color-border);
-    border-radius: 2px;
+    border-radius: 6px;
     padding: 0.1em 0.4em;
     font-size: 0.875em;
     font-weight: 500;
+    color: var(--color-brand-content);
 }
 
 article[role=main] .highlight pre {
@@ -434,7 +451,7 @@ article[role=main] .highlight pre {
     font-size: 0.875rem;
     line-height: 1.5;
     border: 1px solid var(--color-border);
-    border-radius: 0;
+    border-radius: var(--border-radius);
     background-color: var(--color-background-highlight);
     padding: 1.2rem;
 }
@@ -478,9 +495,9 @@ a.reference:hover {
 /* --- Admonitions --- */
 
 .admonition {
-    border-radius: 0;
+    border-radius: var(--border-radius);
     border: 1px solid var(--color-border);
-    border-left: 3px solid var(--color-title);
+    border-left: 3px solid var(--vekgram-blue);
     padding: 1rem 1.5rem;
     margin: 1.5rem 0;
 }
@@ -496,8 +513,10 @@ p.admonition-title {
 
 table.docutils {
     border: 1px solid var(--color-table-border);
-    border-radius: 0;
-    border-collapse: collapse;
+    border-radius: var(--border-radius);
+    border-collapse: separate;
+    border-spacing: 0;
+    overflow: hidden;
     margin: 1.5rem 0;
     width: 100%;
     max-width: 100%;
@@ -537,9 +556,9 @@ dl.py {
 dl.py dt {
     box-sizing: border-box !important;
     font-family: "Elms Sans", sans-serif !important;
-    background-color: var(--color-background-highlight) !important;
-    border-radius: 0 !important;
-    border-left: 3px solid var(--color-title) !important;
+    background-color: var(--vekgram-blue-soft) !important;
+    border-radius: 8px !important;
+    border-left: 3px solid var(--vekgram-blue) !important;
     padding: 0.5rem 1rem !important;
     margin: 0.75rem 0 !important;
     font-size: 0.9rem;
@@ -596,15 +615,16 @@ article[role=main] li {
 .related-pages a {
     background-color: var(--color-button);
     border: 1px solid var(--color-border);
-    border-radius: 0;
+    border-radius: 8px;
     padding: 0.6rem 1rem;
     font-family: "Elms Sans", sans-serif;
     font-size: 0.9rem;
-    transition: background-color 0.15s ease;
+    transition: background-color 0.15s ease, border-color 0.15s ease;
 }
 
 .related-pages a:hover {
-    background-color: var(--color-background-highlight);
+    background-color: var(--vekgram-blue-soft);
+    border-color: var(--vekgram-blue);
 }
 
 /* --- Bottom of page --- */
@@ -620,11 +640,12 @@ article[role=main] li {
 /* --- Blockquotes --- */
 
 blockquote {
-    border-left: 3px solid var(--color-border);
-    border-radius: 0;
+    border-left: 3px solid var(--vekgram-blue);
+    border-radius: 0 8px 8px 0;
     padding: 0.5rem 1rem;
     margin: 1.5rem 0;
     color: var(--color-foreground-primary);
+    background-color: var(--color-background-secondary);
 }
 
 /* --- Usable-by badges --- */
@@ -634,6 +655,7 @@ blockquote {
     align-items: center;
     gap: 0.5rem;
     border: 1px solid var(--color-border);
+    border-radius: 8px;
     padding: 0.35rem 0.75rem;
     margin: 0.75rem 0;
     font-size: 0.85rem;
@@ -719,7 +741,7 @@ kbd, .guilabel {
     font-family: "Elms Sans", sans-serif;
     background-color: var(--color-guilabel-background);
     border: 1px solid var(--color-guilabel-border);
-    border-radius: 2px;
+    border-radius: 6px;
     padding: 0.1em 0.4em;
     font-size: 0.875em;
 }
@@ -744,5 +766,28 @@ article[role=main] .code-block-caption {
     padding: 0.4rem 1.2rem;
     border: 1px solid var(--color-border);
     border-bottom: none;
-    background-color: var(--color-background-highlight);
+    border-radius: var(--border-radius) var(--border-radius) 0 0;
+    background-color: var(--vekgram-blue-soft);
+}
+
+/* --- Brand accent --- */
+
+body::before {
+    content: "";
+    display: block;
+    height: 3px;
+    background: linear-gradient(90deg, var(--vekgram-blue), var(--vekgram-indigo));
+}
+
+.sidebar-logo {
+    transition: filter 0.2s ease;
+}
+
+.sidebar-brand:hover .sidebar-logo {
+    filter: drop-shadow(0 0 6px rgba(37, 99, 235, 0.45));
+}
+
+.mobile-header {
+    border-bottom: 1px solid var(--color-border);
+    box-shadow: 0 1px 0 var(--vekgram-blue-soft);
 }
