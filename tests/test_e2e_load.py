@@ -348,7 +348,11 @@ async def test_uploads_do_not_buffer_the_whole_file(tmp_path):
 
     result = await measure(lambda: client.save_file(str(path)), dc)
 
-    assert result.peak_mib < size / CHUNK / 2, (
+    # bounded window, not most of the file: half the file plus a slack for the
+    # configured send window (queue + in-flight parts + one read batch), which
+    # does not scale with the file size
+    window_slack_mib = 14  # 28 queued/in-flight parts x 512 KiB is 14 MiB, plus a batch
+    assert result.peak_mib < size / CHUNK / 2 + window_slack_mib, (
         f"{result.peak_mib:.0f} MiB peak uploading a {size // CHUNK} MiB file; the "
         "pipeline should hold a bounded window, not most of the file"
     )
