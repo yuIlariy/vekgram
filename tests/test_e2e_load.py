@@ -193,9 +193,14 @@ async def test_downloading_thirty_files_to_disk_barely_uses_memory(tmp_path):
 
     result, _ = await asyncio.wait_for(run_downloads(dc, 30, tmp_path), timeout=180)
 
-    assert result.peak_mib < 48, (
-        f"{result.peak_mib:.0f} MiB peak writing 30 files straight to disk; parts "
-        "should not be held once written"
+    # bounded by the disk-write budget (64 chunks by default, wzgram's
+    # write-mode level), plus in-flight slack; parts must not be held once
+    # written, so a much larger peak means the budget is not being honored
+    budget = pyrogram.Client.MAX_DISK_WRITE_CHUNKS + Session.MAX_INFLIGHT_MEDIA * 3
+
+    assert result.peak_mib < budget + 24, (
+        f"{result.peak_mib:.0f} MiB peak writing 30 files straight to disk; the "
+        f"disk-write budget is {budget} chunks, so this is not bounded by it"
     )
 
 
