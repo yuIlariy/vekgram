@@ -215,9 +215,18 @@ async def test_download_memory_does_not_grow_with_concurrency(tmp_path):
         run_downloads(FakeDC(FILE, step=FAST), 24, tmp_path / "high"), timeout=180
     )
 
-    assert high.peak_mib < low.peak_mib * 3, (
+    # the peak is bounded by the shared disk-write budget, not by the number of
+    # transfers: tripling the concurrency may grow it only up to that budget
+    budget = pyrogram.Client.MAX_DISK_WRITE_CHUNKS
+
+    assert high.peak_mib < low.peak_mib + budget, (
         f"tripling the concurrency took memory from {low.peak_mib:.0f} to "
-        f"{high.peak_mib:.0f} MiB, so something scales per transfer"
+        f"{high.peak_mib:.0f} MiB; beyond the shared {budget}-chunk disk-write "
+        "budget something scales per transfer"
+    )
+    assert high.peak_mib < budget + Session.MAX_INFLIGHT_MEDIA * 3 + 24, (
+        f"{high.peak_mib:.0f} MiB peak for 24 parallel disk downloads; the "
+        f"disk-write budget is {budget} chunks, so this is not bounded by it"
     )
 
 
