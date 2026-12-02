@@ -47,7 +47,7 @@ MAX_RETRIES = 16
 STALL_TIMEOUT = int(os.environ.get("VEKGRAM_UPLOAD_STALL_TIMEOUT", 300))
 READ_BUFFER = 4 * 1024 * 1024
 MAX_BATCH = 4 * 1024 * 1024
-PACER_BURST = 32
+PACER_BURST = 8  # small start: a big burst is a herd the server floods
 
 
 def _upload_tier_params(is_bot: bool, is_premium: bool) -> tuple:
@@ -60,7 +60,7 @@ def _upload_tier_params(is_bot: bool, is_premium: bool) -> tuple:
     """
     if is_bot:
         return (
-            int(os.environ.get("VEKGRAM_UPLOAD_RATE_BOT", 128)),
+            int(os.environ.get("VEKGRAM_UPLOAD_RATE_BOT", 96)),
             min(int(os.environ.get("VEKGRAM_UPLOAD_POOL_BOT", 14)), POOL_SIZE),
         )
     if is_premium:
@@ -69,7 +69,7 @@ def _upload_tier_params(is_bot: bool, is_premium: bool) -> tuple:
             min(int(os.environ.get("VEKGRAM_UPLOAD_POOL_PREMIUM", 14)), POOL_SIZE),
         )
     return (
-        int(os.environ.get("VEKGRAM_UPLOAD_RATE_USER", 64)),
+        int(os.environ.get("VEKGRAM_UPLOAD_RATE_USER", 48)),
         min(int(os.environ.get("VEKGRAM_UPLOAD_POOL_USER", 12)), POOL_SIZE),
     )
 

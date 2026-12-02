@@ -363,23 +363,25 @@ def _download_tier_params(is_bot: bool, is_premium: bool) -> tuple:
         return (
             int(os.environ.get("VEKGRAM_DL_POOL_BOT", 8)),
             int(os.environ.get("VEKGRAM_DL_WORKERS_BOT", 6)),
-            int(os.environ.get("VEKGRAM_DL_RATE_BOT", 64)),
-            int(os.environ.get("VEKGRAM_DL_BURST_BOT", 32)),
+            int(os.environ.get("VEKGRAM_DL_RATE_BOT", 48)),
+            # a big burst fires a herd at transfer start, the server floods it,
+            # and the episode costs a full FLOOD_WAIT - keep the start small
+            int(os.environ.get("VEKGRAM_DL_BURST_BOT", 8)),
         )
     if is_premium:
         return (
             int(os.environ.get("VEKGRAM_DL_POOL_PREMIUM", 10)),
             int(os.environ.get("VEKGRAM_DL_WORKERS_PREMIUM", 6)),
             int(os.environ.get("VEKGRAM_DL_RATE_PREMIUM", 150)),
-            int(os.environ.get("VEKGRAM_DL_BURST_PREMIUM", 48)),
+            int(os.environ.get("VEKGRAM_DL_BURST_PREMIUM", 35)),
         )
     # plain users get double the old default rate too; the adaptive pacer backs
     # the rate off on every FLOOD_WAIT, so a faster start is self-regulating
     return (
         int(os.environ.get("VEKGRAM_DL_POOL_USER", 6)),
         int(os.environ.get("VEKGRAM_DL_WORKERS_USER", 4)),
-        int(os.environ.get("VEKGRAM_DL_RATE_USER", 32)),
-        int(os.environ.get("VEKGRAM_DL_BURST_USER", 24)),
+        int(os.environ.get("VEKGRAM_DL_RATE_USER", 24)),
+        int(os.environ.get("VEKGRAM_DL_BURST_USER", 8)),
     )
 
 
