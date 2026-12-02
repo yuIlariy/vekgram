@@ -150,13 +150,16 @@ success the rate ramps back up slowly (+0.5/s after 2 s without floods), like th
 download pacer.
 
 Download tiers (``VEKGRAM_DL_POOL_*``, ``VEKGRAM_DL_WORKERS_*``, ``VEKGRAM_DL_RATE_*``,
-``VEKGRAM_DL_BURST_*``) default to 8 sessions / 6 workers / 64 rps / 32 burst for bots,
-10 / 6 / 150 / 48 for premium users and 6 / 4 / 32 / 24 for plain users; upload tiers
-(``VEKGRAM_UPLOAD_RATE_*``, ``VEKGRAM_UPLOAD_POOL_*``) default to 128 rps / 14 sessions for
-bots, 300 / 14 for premium and 64 / 12 for users. Since a download chunk is 1 MiB and an
-upload part is 512 KiB, the bot defaults cap a single transfer at ~64 MiB/s down and
-~64 MiB/s up — roughly double the ~19 MB/s the old defaults sustained. All are
-self-regulating: the pacers back off on floods, so raising them is safe.
+``VEKGRAM_DL_BURST_*``) default to 8 sessions / 6 workers / 48 rps / burst 8 for bots,
+10 / 6 / 150 / 35 for premium users and 6 / 4 / 24 / 8 for plain users; upload tiers
+(``VEKGRAM_UPLOAD_RATE_*``, ``VEKGRAM_UPLOAD_POOL_*``) default to 96 rps / 14 sessions for
+bots, 300 / 14 for premium and 48 / 12 for users, with the upload pacer burst at 8.
+Since a download chunk is 1 MiB and an upload part is 512 KiB, the bot defaults cap a
+single transfer at ~48 MiB/s down and ~48 MiB/s up. **Keep the bursts small**: a big burst
+fires a herd of requests at transfer start, the server floods it, and the episode costs a
+full FLOOD_WAIT — measured, burst 32 at 64 rps collapses a 40 rps-limited server to
+~19 MiB/s, while burst 8 sustains ~37 MiB/s. All tiers are self-regulating: the pacers back
+off on floods, so raising the rates is safe.
 
 Media and CDN pool sessions ping every ``VEKGRAM_MEDIA_PING_INTERVAL`` (30) seconds instead
 of every 5: a dozen pooled file connections do not need a 5 s keepalive each. The main session
