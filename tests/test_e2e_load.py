@@ -415,10 +415,10 @@ async def test_the_download_pacer_enforces_the_configured_rate(tmp_path):
     )
 
 
-async def test_a_bot_download_sustains_double_the_old_rate(tmp_path):
-    # bot default is 32 rps x 1 MiB: a 256 MiB file takes ~8 s on a quiet
-    # runner; the bound is loose enough for loaded CI runners
-    # fails on the old tier even where a loaded runner inflates both sides.
+async def test_a_bot_download_sustains_the_starting_rate(tmp_path):
+    # bot default starts small at 24 rps x 1 MiB and only climbs from there:
+    # a 256 MiB file takes ~10.7 s on a quiet runner; the bound is loose enough
+    # for loaded CI runners and fails if the pacer stalls below the start rate.
     size = 256 * CHUNK
     # step=0: no link latency, so the pacer rate is the only timer
     dc = FakeDC(size, step=0.0)
@@ -429,13 +429,14 @@ async def test_a_bot_download_sustains_double_the_old_rate(tmp_path):
     elapsed = time.monotonic() - started
 
     assert dc.served == size // CHUNK
-    assert elapsed < (size // CHUNK) / 32 * 4, (
-        f"{elapsed:.2f}s for {size // CHUNK} chunks at the 32 rps bot tier"
+    assert elapsed < (size // CHUNK) / 24 * 4, (
+        f"{elapsed:.2f}s for {size // CHUNK} chunks at the 24 rps bot start tier"
     )
 
 
-async def test_a_bot_upload_sustains_double_the_old_rate(tmp_path):
-    # bot default is 64 parts/s x 512 KiB (~32 MiB/s): 256 parts take ~4 s.
+async def test_a_bot_upload_sustains_the_starting_rate(tmp_path):
+    # bot default starts small at 48 parts/s x 512 KiB (~24 MiB/s) and climbs
+    # toward the 300 ceiling from there: 256 parts take ~5.3 s on a quiet runner.
     size = 128 * CHUNK
     dc = FakeDC(size, step=0.0)  # pacer-only timing, see the download test
     client = make_client(dc, bot=True)
@@ -448,8 +449,8 @@ async def test_a_bot_upload_sustains_double_the_old_rate(tmp_path):
     elapsed = time.monotonic() - started
 
     assert dc.served == size // UPLOAD_PART
-    assert elapsed < (size // UPLOAD_PART) / 64 * 4, (
-        f"{elapsed:.2f}s for {size // UPLOAD_PART} parts at the 64 rps bot tier"
+    assert elapsed < (size // UPLOAD_PART) / 48 * 4, (
+        f"{elapsed:.2f}s for {size // UPLOAD_PART} parts at the 48 rps bot start tier"
     )
 
 
@@ -516,9 +517,10 @@ class ServerBucketDC(FakeDC):
 
 async def test_a_flood_herd_does_not_collapse_the_transfer(tmp_path):
     # server allows 40 rps and answers FLOOD_WAIT_8 past it; the bot tier starts
-    # at 64 rps, so the pacer must converge below 40 fast. With the old 1/s-gated
-    # backoff this produced ~60 floods and collapsed to ~7 MiB/s; the herd-aware
-    # backoff keeps it under 30 while still finishing.
+    # small (24 rps, burst 8) and climbs +0.5/s toward the 150 ceiling, and the
+    # gentle gated x0.85 backoff settles the rate just under the server limit
+    # instead of collapsing (sim: 0-6 floods, 21.9+ MiB/s against 24/40/64 rps
+    # servers). A big starting burst shows up here as dozens of floods.
     size = 192 * CHUNK
     dc = ServerBucketDC(size, step=0.0, server_rate=40, server_burst=16, flood_amount=8)
     client = make_client(dc, bot=True)
@@ -528,7 +530,7 @@ async def test_a_flood_herd_does_not_collapse_the_transfer(tmp_path):
     assert dc.served == size // CHUNK
     assert (tmp_path / "f.bin").stat().st_size == size
     assert dc.floods < 10, (
-        f"{dc.floods} floods against a 40 rps server; the herd-aware backoff should "
+        f"{dc.floods} floods against a 40 rps server; the gated x0.85 backoff should "
         "converge the pacer below the server rate after the first episode; "
         "a big starting burst shows up here as dozens of floods"
     )

@@ -771,19 +771,21 @@ async def test_parallel_cdn_download_reuploads_once_and_recovers():
 def test_download_tier_defaults_and_env_override(monkeypatch):
     from pyrogram.client import _download_tier_params
 
-    # a 1 MiB chunk per request means rate/s == MiB/s; the burst stays <= 8
-    # (only small files parallelize in one RTT window) and the pacer ceiling is
-    # flat, so there is no ramp-up burst either (sim: burst 32 at 64 rps with a
-    # 150 ceiling collapsed a 40 rps server to ~19 MiB/s; 32 rps / burst 8 /
-    # flat ceiling sustains ~33 with ~0 floods and no drop)
-    assert _download_tier_params(True, False) == (8, 6, 32, 8)
-    assert _download_tier_params(False, True) == (10, 6, 150, 8)
-    assert _download_tier_params(False, False) == (6, 4, 16, 8)
+    # a 1 MiB chunk per request means rate/s == MiB/s; the base rate starts
+    # small and the burst stays <= 8 for bots/users (only small files
+    # parallelize in one RTT window) - the pacer then climbs to its high
+    # ceiling and holds at the server's limit (the wzgram shape: start small,
+    # climb to max, maintain; sim: 16 rps base / burst 8 / ceiling 150 holds
+    # 21.9-35.9 MiB/s with 0-6 floods against 24/40/64 rps servers)
+    assert _download_tier_params(True, False) == (8, 6, 24, 8)
+    assert _download_tier_params(False, True) == (10, 6, 150, 35)
+    assert _download_tier_params(False, False) == (6, 4, 12, 8)
 
     for is_bot, is_premium in ((True, False), (False, True), (False, False)):
         pool, workers, rate, burst = _download_tier_params(is_bot, is_premium)
-        assert burst <= 8, f"burst {burst} is a starting herd; keep it <= 8"
-        assert rate >= 16
+        assert rate >= 12, f"base rate {rate} starts too low to climb from"
+        if not is_premium:
+            assert burst <= 8, f"burst {burst} is a starting herd; keep it <= 8"
 
     monkeypatch.setenv("VEKGRAM_DL_RATE_BOT", "99")
     assert _download_tier_params(True, False)[2] == 99
@@ -793,9 +795,10 @@ def test_upload_tier_defaults_and_env_override(monkeypatch):
     from pyrogram.methods.advanced import save_file
     from pyrogram.methods.advanced.save_file import _upload_tier_params
 
-    # 512 KiB per part, so parts/s is twice MiB/s; the pacer burst must stay
-    # small for the same herd reason as downloads
-    assert _upload_tier_params(True, False) == (64, 14)
+    # 512 KiB per part, so parts/s is twice MiB/s; the base rate starts small
+    # and the pacer burst must stay small too (same starting-herd reason as
+    # downloads) - the pacer climbs to its high ceiling and holds there
+    assert _upload_tier_params(True, False) == (48, 14)
     assert _upload_tier_params(False, True) == (300, 14)
     assert _upload_tier_params(False, False) == (32, 12)
     assert save_file.PACER_BURST <= 8, (
@@ -1662,18 +1665,20 @@ async def test_paid_media_non_blocking_download_still_returns_none():
     assert sorted(started) == ["a.bin", "b.bin"], "non-blocking downloads still start in the background"
 
 
-def test_transfer_pacers_have_no_ramp_ceiling_or_burst():
-    """The download/CDN/upload pacers must be flat: ceiling == rate, burst == 1.
+def test_transfer_pacers_climb_to_a_high_ceiling_with_a_small_burst():
+    """The download/CDN/upload pacers start small and climb to a high ceiling.
 
-    A ceiling above the base rate is a ramp-up burst: the rate climbs into the
-    server's flood limit minutes into a transfer, then drops. Sim-measured.
+    ceiling = max(base, 150/300) is deliberate (the wzgram shape): the rate
+    starts at the small base, ramps up +step/s on clean seconds and *holds* at
+    the server's limit instead of burst-then-dropping, and the gentle gated
+    x0.85 flood backoff settles it just under the flood limit. Sim-measured.
     """
     import pathlib
     root = pathlib.Path(__file__).resolve().parents[1]
     client_src = (root / "pyrogram" / "client.py").read_text(encoding="utf-8")
     save_src = (root / "pyrogram" / "methods" / "advanced" / "save_file.py").read_text(encoding="utf-8")
 
-    assert "ceiling=max(dl_rate, 150)" not in client_src
-    assert "ceiling=dl_rate" in client_src
-    assert "ceiling=max(rate_limit, 300)" not in save_src
-    assert "ceiling=rate_limit" in save_src
+    assert client_src.count("ceiling=max(dl_rate, 150)") == 2  # media + CDN pacers
+    assert "ceiling=dl_rate" not in client_src
+    assert "ceiling=max(rate_limit, 300)" in save_src
+    assert "ceiling=rate_limit" not in save_src
