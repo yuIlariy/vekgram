@@ -17,6 +17,7 @@
 #  along with Pyrogram.  If not, see <http://www.gnu.org/licenses/>.
 
 import asyncio
+import os
 import time
 from typing import Dict, Optional
 
@@ -88,6 +89,12 @@ class TokenBucket:
 
 
 class AdaptiveBucket(TokenBucket):
+    # a hard cut on the first flood of an episode, a small cut on every flood
+    # inside the same second: floods arrive in herds, and waiting for the 1/s
+    # gate let dozens of FLOOD_WAITs park workers at full rate for the whole
+    # wait, collapsing throughput instead of converging under the server's limit
+    HERD_BACKOFF = 0.97
+
     def __init__(
         self,
         rate: float,
@@ -95,13 +102,16 @@ class AdaptiveBucket(TokenBucket):
         burst: Optional[float] = None,
         floor: float = 1.0,
         step: float = 0.5,
-        backoff: float = 0.85,
+        backoff: Optional[float] = None,
     ):
         super().__init__(rate, burst)
         self._ceiling = ceiling
         self._floor = floor
         self._step = step
-        self._backoff = backoff
+        self._backoff = (
+            backoff if backoff is not None
+            else float(os.environ.get("VEKGRAM_FLOOD_BACKOFF", 0.70))
+        )
         self._last_up = time.monotonic()
         self._last_down = 0.0
 
@@ -117,6 +127,11 @@ class AdaptiveBucket(TokenBucket):
             self._last_down = now
             self._last_up = now
             self.rate = max(self.rate * self._backoff, self._floor)
+        else:
+            self.rate = max(self.rate * self.HERD_BACKOFF, self._floor)
+        # never leave a full burst parked after a flood: the re-fire must be
+        # paced, not a synchronized herd that invites the next flood
+        self._tokens = min(self._tokens, self._rate)
 
 
 class RateLimiter:
