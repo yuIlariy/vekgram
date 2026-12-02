@@ -47,7 +47,7 @@ MAX_RETRIES = 16
 STALL_TIMEOUT = int(os.environ.get("VEKGRAM_UPLOAD_STALL_TIMEOUT", 300))
 READ_BUFFER = 4 * 1024 * 1024
 MAX_BATCH = 4 * 1024 * 1024
-PACER_BURST = 8  # small start: a big burst is a herd the server floods
+PACER_BURST = 8  # tiny: only lets small uploads parallelize; a big burst gets flooded
 
 
 def _upload_tier_params(is_bot: bool, is_premium: bool) -> tuple:
@@ -60,7 +60,7 @@ def _upload_tier_params(is_bot: bool, is_premium: bool) -> tuple:
     """
     if is_bot:
         return (
-            int(os.environ.get("VEKGRAM_UPLOAD_RATE_BOT", 96)),
+            int(os.environ.get("VEKGRAM_UPLOAD_RATE_BOT", 64)),
             min(int(os.environ.get("VEKGRAM_UPLOAD_POOL_BOT", 14)), POOL_SIZE),
         )
     if is_premium:
@@ -69,7 +69,7 @@ def _upload_tier_params(is_bot: bool, is_premium: bool) -> tuple:
             min(int(os.environ.get("VEKGRAM_UPLOAD_POOL_PREMIUM", 14)), POOL_SIZE),
         )
     return (
-        int(os.environ.get("VEKGRAM_UPLOAD_RATE_USER", 48)),
+        int(os.environ.get("VEKGRAM_UPLOAD_RATE_USER", 32)),
         min(int(os.environ.get("VEKGRAM_UPLOAD_POOL_USER", 12)), POOL_SIZE),
     )
 
@@ -295,7 +295,7 @@ class SaveFile:
 
             next_batch_task = None
             _pacer = AdaptiveBucket(
-                rate=rate_limit, ceiling=max(rate_limit, 300), burst=PACER_BURST, step=1.0
+                rate=rate_limit, ceiling=rate_limit, burst=PACER_BURST, step=1.0
             )
             # every tier is paced: the bucket smooths bursts and backs the rate off
             # on every FLOOD_WAIT, so even the premium ceiling self-regulates instead

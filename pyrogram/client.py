@@ -363,9 +363,9 @@ def _download_tier_params(is_bot: bool, is_premium: bool) -> tuple:
         return (
             int(os.environ.get("VEKGRAM_DL_POOL_BOT", 8)),
             int(os.environ.get("VEKGRAM_DL_WORKERS_BOT", 6)),
-            int(os.environ.get("VEKGRAM_DL_RATE_BOT", 48)),
-            # a big burst fires a herd at transfer start, the server floods it,
-            # and the episode costs a full FLOOD_WAIT - keep the start small
+            int(os.environ.get("VEKGRAM_DL_RATE_BOT", 32)),
+            # a tiny burst only lets small files parallelize in one RTT window;
+            # a big burst is a herd the server floods, costing a full FLOOD_WAIT
             int(os.environ.get("VEKGRAM_DL_BURST_BOT", 8)),
         )
     if is_premium:
@@ -373,14 +373,14 @@ def _download_tier_params(is_bot: bool, is_premium: bool) -> tuple:
             int(os.environ.get("VEKGRAM_DL_POOL_PREMIUM", 10)),
             int(os.environ.get("VEKGRAM_DL_WORKERS_PREMIUM", 6)),
             int(os.environ.get("VEKGRAM_DL_RATE_PREMIUM", 150)),
-            int(os.environ.get("VEKGRAM_DL_BURST_PREMIUM", 35)),
+            int(os.environ.get("VEKGRAM_DL_BURST_PREMIUM", 8)),
         )
     # plain users get double the old default rate too; the adaptive pacer backs
     # the rate off on every FLOOD_WAIT, so a faster start is self-regulating
     return (
         int(os.environ.get("VEKGRAM_DL_POOL_USER", 6)),
         int(os.environ.get("VEKGRAM_DL_WORKERS_USER", 4)),
-        int(os.environ.get("VEKGRAM_DL_RATE_USER", 24)),
+        int(os.environ.get("VEKGRAM_DL_RATE_USER", 16)),
         int(os.environ.get("VEKGRAM_DL_BURST_USER", 8)),
     )
 
@@ -1980,7 +1980,7 @@ class Client(Methods):
                 _done_count = 0
                 _total_chunks = 0
                 _getfile_rate = AdaptiveBucket(
-                    rate=dl_rate, ceiling=max(dl_rate, 150), burst=dl_burst
+                    rate=dl_rate, ceiling=dl_rate, burst=dl_burst
                 )
                 # every tier is paced: the bucket smooths bursts and backs the rate
                 # off on every FLOOD_WAIT, so even the premium ceiling self-regulates
@@ -2296,7 +2296,7 @@ class Client(Methods):
                     await _drop_prefetch()
 
                     _cdn_rate = AdaptiveBucket(
-                        rate=dl_rate, ceiling=max(dl_rate, 150), burst=dl_burst
+                        rate=dl_rate, ceiling=dl_rate, burst=dl_burst
                     )
                     _cdn_flood_until = 0.0
                     _cdn_flood_gate = asyncio.Lock()
