@@ -81,11 +81,11 @@ Every budget on the transfer path is shared by every client in the process, beca
 running fifteen clients otherwise multiplied every per-client reservation by fifteen.
 
 ``VEKGRAM_MAX_READ_AHEAD`` (64) is the single ceiling on how much memory streaming may hold,
-whatever the client count. Disk downloads draw on a tighter separate budget,
-``VEKGRAM_MAX_DISK_WRITE_CHUNKS`` (24): a chunk written to disk stays resident until its
-offloaded ``pwrite`` completes, and disk writes now run on the shared IO executor instead of
-the event-loop thread, so the loop never blocks on a slow disk. The handler thread pool is
-shared the same way, through ``VEKGRAM_HANDLER_WORKERS``.
+whatever the client count. Disk downloads draw on their own separate budget of the same size,
+``VEKGRAM_MAX_DISK_WRITE_CHUNKS`` (64, wzgram's write-mode level): a chunk written to disk
+stays resident until its offloaded ``pwrite`` completes, and disk writes run on the shared IO
+executor instead of the event-loop thread, so the loop never blocks on a slow disk. The handler
+thread pool is shared the same way, through ``VEKGRAM_HANDLER_WORKERS``.
 
 Measured with fifteen clients each streaming 60 MiB: 419.5 MiB above baseline before,
 62.9 MiB after. Thirty parallel downloads to disk peak under 48 MiB.
