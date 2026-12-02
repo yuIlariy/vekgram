@@ -93,7 +93,12 @@ async def test_read_ahead_budget_is_shared_per_loop():
     c = pyrogram.Client("ra", api_id=1, api_hash="x", in_memory=True)
     assert c.read_ahead_slots is c.read_ahead_slots
     assert c.read_ahead_slots is client_mod.transfer_budget(
-        client_mod.Client.MAX_READ_AHEAD_CHUNKS
+        client_mod.Client.MAX_READ_AHEAD_CHUNKS, "read_ahead"
+    )
+    assert c.read_ahead_slots is not c.disk_write_slots, (
+        "the read-ahead and disk-write budgets must stay independent even when "
+        "they are sized alike, or write-mode downloads would drain the "
+        "streaming budget"
     )
 
 
@@ -263,8 +268,9 @@ async def test_download_flood_waits_are_gated_and_staggered(monkeypatch, caplog)
     assert dc.getfile_calls == SIZE // CHUNK + 3  # every chunk served, 3 of them flooded first
     flood_sleeps = [s for s in slept if 4 <= s <= 6]
     assert len(flood_sleeps) == 3, (
-        f"slept {slept}; each of the 3 flooded GetFile calls must wait ~5s "
-        "(armed gate deadline +- clock epsilon, plus up to 1s jitter)"
+        f"slept {slept}; each of the 3 flooded GetFile calls must wait the "
+        "server-asked ~5s (wzgram sleeps the plain amount; the pacer paces "
+        "the re-fire)"
     )
     assert all(4 <= s <= 6 for s in slept), slept
 
@@ -328,8 +334,8 @@ async def test_cdn_flood_waits_are_gated_and_staggered(monkeypatch, caplog):
         f"{dc.cdn_calls} GetCdnFile calls; every chunk served, 3 of them flooded first"
     )
     assert len(slept) == 3 and all(4 <= s <= 6 for s in slept), (
-        f"slept {slept}; each flooded GetCdnFile must wait on the armed ~5s gate "
-        "deadline (+- clock epsilon) plus at most 1s of jitter, not its own full sleep"
+        f"slept {slept}; each flooded GetCdnFile must wait the server-asked ~5s "
+        "(wzgram sleeps the plain amount; the pacer paces the re-fire)"
     )
     cdn_warnings = sum(
         1 for r in caplog.records

@@ -771,19 +771,20 @@ async def test_parallel_cdn_download_reuploads_once_and_recovers():
 def test_download_tier_defaults_and_env_override(monkeypatch):
     from pyrogram.client import _download_tier_params
 
-    # a 1 MiB chunk per request means rate/s == MiB/s; the base rate starts
-    # small and the burst stays <= 8 for bots/users (only small files
-    # parallelize in one RTT window) - the pacer then climbs to its high
-    # ceiling and holds at the server's limit (the wzgram shape: start small,
-    # climb to max, maintain; sim: 16 rps base / burst 8 / ceiling 150 holds
-    # 21.9-35.9 MiB/s with 0-6 floods against 24/40/64 rps servers)
-    assert _download_tier_params(True, False) == (8, 6, 24, 8)
-    assert _download_tier_params(False, True) == (10, 6, 150, 35)
-    assert _download_tier_params(False, False) == (6, 4, 12, 8)
+    # a 1 MiB chunk per request means rate/s == MiB/s; these are wzgram's exact
+    # tiers - the base rate starts small (16 rps bot) so a transfer begins
+    # under the server's limit, and the burst stays <= 8 for bots/users (only
+    # small files parallelize in one RTT window); the pacer then climbs to its
+    # high ceiling and holds at the server's limit (sim: 16 rps base / burst 8 /
+    # ceiling 150 holds 21.9-35.9 MiB/s with 0-6 floods against 24/40/64 rps
+    # servers - wzgram's sustained 19.4+ MB/s on bots)
+    assert _download_tier_params(True, False) == (5, 3, 16, 8)
+    assert _download_tier_params(False, True) == (6, 4, 150, 35)
+    assert _download_tier_params(False, False) == (5, 3, 8, 8)
 
     for is_bot, is_premium in ((True, False), (False, True), (False, False)):
         pool, workers, rate, burst = _download_tier_params(is_bot, is_premium)
-        assert rate >= 12, f"base rate {rate} starts too low to climb from"
+        assert rate >= 8, f"base rate {rate} starts too low to climb from"
         if not is_premium:
             assert burst <= 8, f"burst {burst} is a starting herd; keep it <= 8"
 
@@ -795,14 +796,14 @@ def test_upload_tier_defaults_and_env_override(monkeypatch):
     from pyrogram.methods.advanced import save_file
     from pyrogram.methods.advanced.save_file import _upload_tier_params
 
-    # 512 KiB per part, so parts/s is twice MiB/s; the base rate starts small
-    # and the pacer burst must stay small too (same starting-herd reason as
-    # downloads) - the pacer climbs to its high ceiling and holds there
-    assert _upload_tier_params(True, False) == (48, 14)
+    # 512 KiB per part, so parts/s is twice MiB/s; wzgram's exact tiers - the
+    # base rate starts small (32 parts/s bot) and the pacer climbs to its high
+    # ceiling and holds at the server's limit, same shape as downloads
+    assert _upload_tier_params(True, False) == (32, 8)
     assert _upload_tier_params(False, True) == (300, 14)
     assert _upload_tier_params(False, False) == (32, 12)
-    assert save_file.PACER_BURST <= 8, (
-        f"PACER_BURST {save_file.PACER_BURST} is a starting herd; keep it <= 8"
+    assert save_file.PACER_BURST <= 16, (
+        f"PACER_BURST {save_file.PACER_BURST} above wzgram's 16 is a starting herd"
     )
 
     monkeypatch.setenv("VEKGRAM_UPLOAD_RATE_BOT", "7")
@@ -1665,20 +1666,23 @@ async def test_paid_media_non_blocking_download_still_returns_none():
     assert sorted(started) == ["a.bin", "b.bin"], "non-blocking downloads still start in the background"
 
 
-def test_transfer_pacers_climb_to_a_high_ceiling_with_a_small_burst():
-    """The download/CDN/upload pacers start small and climb to a high ceiling.
+def test_transfer_pacers_match_the_wzgram_shape():
+    """wzgram's exact pacing shape, pinned at the source level.
 
-    ceiling = max(base, 150/300) is deliberate (the wzgram shape): the rate
-    starts at the small base, ramps up +step/s on clean seconds and *holds* at
-    the server's limit instead of burst-then-dropping, and the gentle gated
-    x0.85 flood backoff settles it just under the flood limit. Sim-measured.
+    The direct download pacer starts small and climbs to a high ceiling
+    (max(rate, 150)) so it holds at the server's limit instead of
+    burst-then-dropping; the CDN pacer stays flat at the base rate (wzgram's
+    plain token bucket - no climb-into-flood on the CDN); the upload pacer
+    climbs to max(rate, 300). Only bots and plain users are paced; premium
+    users run unpaced, exactly like wzgram. Sim-measured.
     """
     import pathlib
     root = pathlib.Path(__file__).resolve().parents[1]
     client_src = (root / "pyrogram" / "client.py").read_text(encoding="utf-8")
     save_src = (root / "pyrogram" / "methods" / "advanced" / "save_file.py").read_text(encoding="utf-8")
 
-    assert client_src.count("ceiling=max(dl_rate, 150)") == 2  # media + CDN pacers
-    assert "ceiling=dl_rate" not in client_src
-    assert "ceiling=max(rate_limit, 300)" in save_src
-    assert "ceiling=rate_limit" not in save_src
+    assert client_src.count("ceiling=max(dl_rate, 150)") == 1  # direct path only
+    assert "ceiling=dl_rate, burst=dl_burst" in client_src  # CDN pacer is flat
+    assert "ceiling=max(rate_limit, 300)" in save_src  # upload pacer climbs
+    assert "_paced = _is_bot or not _is_premium" in client_src
+    assert "_paced = is_bot or not is_premium" in save_src

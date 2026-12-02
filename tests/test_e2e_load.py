@@ -193,9 +193,14 @@ async def test_downloading_thirty_files_to_disk_barely_uses_memory(tmp_path):
 
     result, _ = await asyncio.wait_for(run_downloads(dc, 30, tmp_path), timeout=180)
 
-    assert result.peak_mib < 48, (
-        f"{result.peak_mib:.0f} MiB peak writing 30 files straight to disk; parts "
-        "should not be held once written"
+    # bounded by the disk-write budget (64 chunks by default, wzgram's
+    # write-mode level), plus in-flight slack; parts must not be held once
+    # written, so a much larger peak means the budget is not being honored
+    budget = pyrogram.Client.MAX_DISK_WRITE_CHUNKS + Session.MAX_INFLIGHT_MEDIA * 3
+
+    assert result.peak_mib < budget + 24, (
+        f"{result.peak_mib:.0f} MiB peak writing 30 files straight to disk; the "
+        f"disk-write budget is {budget} chunks, so this is not bounded by it"
     )
 
 
@@ -210,9 +215,18 @@ async def test_download_memory_does_not_grow_with_concurrency(tmp_path):
         run_downloads(FakeDC(FILE, step=FAST), 24, tmp_path / "high"), timeout=180
     )
 
-    assert high.peak_mib < low.peak_mib * 3, (
+    # the peak is bounded by the shared disk-write budget, not by the number of
+    # transfers: tripling the concurrency may grow it only up to that budget
+    budget = pyrogram.Client.MAX_DISK_WRITE_CHUNKS
+
+    assert high.peak_mib < low.peak_mib + budget, (
         f"tripling the concurrency took memory from {low.peak_mib:.0f} to "
-        f"{high.peak_mib:.0f} MiB, so something scales per transfer"
+        f"{high.peak_mib:.0f} MiB; beyond the shared {budget}-chunk disk-write "
+        "budget something scales per transfer"
+    )
+    assert high.peak_mib < budget + Session.MAX_INFLIGHT_MEDIA * 3 + 24, (
+        f"{high.peak_mib:.0f} MiB peak for 24 parallel disk downloads; the "
+        f"disk-write budget is {budget} chunks, so this is not bounded by it"
     )
 
 
@@ -416,9 +430,10 @@ async def test_the_download_pacer_enforces_the_configured_rate(tmp_path):
 
 
 async def test_a_bot_download_sustains_the_starting_rate(tmp_path):
-    # bot default starts small at 24 rps x 1 MiB and only climbs from there:
-    # a 256 MiB file takes ~10.7 s on a quiet runner; the bound is loose enough
-    # for loaded CI runners and fails if the pacer stalls below the start rate.
+    # bot default starts small at 16 rps x 1 MiB (wzgram's tier) and only climbs
+    # from there: a 256 MiB file takes ~16 s on a quiet runner; the bound is
+    # loose enough for loaded CI runners and fails if the pacer stalls below
+    # the start rate.
     size = 256 * CHUNK
     # step=0: no link latency, so the pacer rate is the only timer
     dc = FakeDC(size, step=0.0)
@@ -429,14 +444,15 @@ async def test_a_bot_download_sustains_the_starting_rate(tmp_path):
     elapsed = time.monotonic() - started
 
     assert dc.served == size // CHUNK
-    assert elapsed < (size // CHUNK) / 24 * 4, (
-        f"{elapsed:.2f}s for {size // CHUNK} chunks at the 24 rps bot start tier"
+    assert elapsed < (size // CHUNK) / 16 * 4, (
+        f"{elapsed:.2f}s for {size // CHUNK} chunks at the 16 rps bot start tier"
     )
 
 
 async def test_a_bot_upload_sustains_the_starting_rate(tmp_path):
-    # bot default starts small at 48 parts/s x 512 KiB (~24 MiB/s) and climbs
-    # toward the 300 ceiling from there: 256 parts take ~5.3 s on a quiet runner.
+    # bot default starts small at 32 parts/s x 512 KiB (~16 MiB/s, wzgram's
+    # tier) and climbs toward the 300 ceiling from there: 256 parts take ~8 s
+    # on a quiet runner.
     size = 128 * CHUNK
     dc = FakeDC(size, step=0.0)  # pacer-only timing, see the download test
     client = make_client(dc, bot=True)
@@ -449,8 +465,8 @@ async def test_a_bot_upload_sustains_the_starting_rate(tmp_path):
     elapsed = time.monotonic() - started
 
     assert dc.served == size // UPLOAD_PART
-    assert elapsed < (size // UPLOAD_PART) / 48 * 4, (
-        f"{elapsed:.2f}s for {size // UPLOAD_PART} parts at the 48 rps bot start tier"
+    assert elapsed < (size // UPLOAD_PART) / 32 * 4, (
+        f"{elapsed:.2f}s for {size // UPLOAD_PART} parts at the 32 rps bot start tier"
     )
 
 
@@ -517,10 +533,11 @@ class ServerBucketDC(FakeDC):
 
 async def test_a_flood_herd_does_not_collapse_the_transfer(tmp_path):
     # server allows 40 rps and answers FLOOD_WAIT_8 past it; the bot tier starts
-    # small (24 rps, burst 8) and climbs +0.5/s toward the 150 ceiling, and the
-    # gentle gated x0.85 backoff settles the rate just under the server limit
-    # instead of collapsing (sim: 0-6 floods, 21.9+ MiB/s against 24/40/64 rps
-    # servers). A big starting burst shows up here as dozens of floods.
+    # small (16 rps, burst 8, wzgram's values) and climbs +0.5/s toward the 150
+    # ceiling, and the gentle gated x0.85 backoff settles the rate just under
+    # the server limit instead of collapsing (sim: 0-6 floods, 21.9+ MiB/s
+    # against 24/40/64 rps servers). A big starting burst shows up here as
+    # dozens of floods.
     size = 192 * CHUNK
     dc = ServerBucketDC(size, step=0.0, server_rate=40, server_burst=16, flood_amount=8)
     client = make_client(dc, bot=True)
