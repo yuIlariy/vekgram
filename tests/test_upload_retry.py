@@ -159,12 +159,14 @@ async def test_simultaneous_floods_share_one_gate(tmp_path, monkeypatch, caplog)
     )
 
 
-def test_stall_timeout_defaults_to_300_and_is_env_tunable(monkeypatch):
+def test_stall_timeout_defaults_to_900_and_is_env_tunable(monkeypatch):
     import importlib
 
+    # 900s is wzgram's value: a flooded upload may sit in its flood waits that
+    # long before it is declared stalled
     monkeypatch.delenv("VEKGRAM_UPLOAD_STALL_TIMEOUT", raising=False)
     importlib.reload(save_file_mod)
-    assert save_file_mod.STALL_TIMEOUT == 300
+    assert save_file_mod.STALL_TIMEOUT == 900
 
     monkeypatch.setenv("VEKGRAM_UPLOAD_STALL_TIMEOUT", "42")
     importlib.reload(save_file_mod)
@@ -172,4 +174,4 @@ def test_stall_timeout_defaults_to_300_and_is_env_tunable(monkeypatch):
 
     monkeypatch.delenv("VEKGRAM_UPLOAD_STALL_TIMEOUT")
     importlib.reload(save_file_mod)
-    assert save_file_mod.STALL_TIMEOUT == 300
+    assert save_file_mod.STALL_TIMEOUT == 900

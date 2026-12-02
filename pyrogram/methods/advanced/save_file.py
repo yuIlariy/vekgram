@@ -34,7 +34,7 @@ from pyrogram import raw
 from pyrogram import utils
 from pyrogram.errors import RPCError, Flood
 from pyrogram.methods.rate_limiter import AdaptiveBucket
-from pyrogram.session import Session, flood_wait_jitter
+from pyrogram.session import Session
 
 log = logging.getLogger(__name__)
 
@@ -43,25 +43,25 @@ POOL_SIZE = 20
 MAX_RETRIES = 16
 # how long an upload may sit with a full queue and no part completing before it
 # is declared stalled (flood or network throttling); flood waits themselves are
-# handled separately and never count towards this
-STALL_TIMEOUT = int(os.environ.get("VEKGRAM_UPLOAD_STALL_TIMEOUT", 300))
+# handled separately and never count towards this. wzgram waits 900s.
+STALL_TIMEOUT = int(os.environ.get("VEKGRAM_UPLOAD_STALL_TIMEOUT", 900))
 READ_BUFFER = 4 * 1024 * 1024
 MAX_BATCH = 4 * 1024 * 1024
-PACER_BURST = 8  # tiny: only lets small uploads parallelize; a big burst gets flooded
+PACER_BURST = 16  # wzgram's value: lets small uploads parallelize in one RTT window
 
 
 def _upload_tier_params(is_bot: bool, is_premium: bool) -> tuple:
     """Per-account upload tier: (SaveFilePart rate/s, session pool size).
 
     Each part is 512 KiB, so the rate in parts/s is twice the ceiling in MiB/s.
-    Defaults are sized for roughly double the previously typical ~19 MB/s: every
-    flood backs the pacer off and staggers the retrying workers, so a fast start
-    is self-regulating.
+    These are wzgram's exact tiers: the base rate starts small (32 parts/s for
+    bots) and the pacer climbs to its high ceiling and holds at the server's
+    limit; on FLOOD_WAIT the rate is cut x0.85 at most once per second.
     """
     if is_bot:
         return (
-            int(os.environ.get("VEKGRAM_UPLOAD_RATE_BOT", 48)),
-            min(int(os.environ.get("VEKGRAM_UPLOAD_POOL_BOT", 14)), POOL_SIZE),
+            int(os.environ.get("VEKGRAM_UPLOAD_RATE_BOT", 32)),
+            min(int(os.environ.get("VEKGRAM_UPLOAD_POOL_BOT", 8)), POOL_SIZE),
         )
     if is_premium:
         return (
@@ -196,29 +196,27 @@ class SaveFile:
                             if isinstance(e.value, int):
                                 delay = min(e.value, 300)
                             _pacer.on_flood()
-                            # one gate arms the earliest retry for the whole upload,
-                            # so workers that all flooded together re-fire staggered
-                            # instead of on the same tick. One warning per flood
-                            # episode, not one per worker.
+                            # the pacer's on_flood already cut the rate and every
+                            # worker re-acquires it before the retry, so the
+                            # re-fire is paced, not a herd. The gate here only
+                            # keeps the log to one warning per flood episode.
+                            # wzgram sleeps exactly `delay`.
                             async with _flood_gate:
                                 _now = time.monotonic()
                                 if _flood_until <= _now:
                                     _flood_warned = False
                                 _flood_until = max(_flood_until, _now + delay)
-                                wait = _flood_until - time.monotonic()
                                 warn = not _flood_warned
                                 _flood_warned = True
-                            delay = wait + flood_wait_jitter(delay)
-                            if isinstance(e, Flood):
-                                (log.warning if warn else log.debug)(
-                                    "Retrying upload part (attempt %d/%d): %s",
-                                    attempt + 1, MAX_RETRIES, err_str[:120],
-                                )
-                            else:
-                                log.warning(
-                                    "Retrying upload part (attempt %d/%d): %s",
-                                    attempt + 1, MAX_RETRIES, err_str[:120],
-                                )
+                            (log.warning if warn else log.debug)(
+                                "Retrying upload part (attempt %d/%d): %s",
+                                attempt + 1, MAX_RETRIES, err_str[:120],
+                            )
+                        else:
+                            log.warning(
+                                "Retrying upload part (attempt %d/%d): %s",
+                                attempt + 1, MAX_RETRIES, err_str[:120],
+                            )
                         await asyncio.sleep(delay)
 
             async def read_batch():
@@ -297,10 +295,9 @@ class SaveFile:
             _pacer = AdaptiveBucket(
                 rate=rate_limit, ceiling=max(rate_limit, 300), burst=PACER_BURST, step=1.0
             )
-            # every tier is paced: the bucket smooths bursts and backs the rate off
-            # on every FLOOD_WAIT, so even the premium ceiling self-regulates instead
-            # of herd-firing into another flood
-            _paced = True
+            # bots and plain users are paced; premium users have the bandwidth
+            # and are left unpaced - wzgram's exact rule
+            _paced = is_bot or not is_premium
             _stalled_since = 0.0
             _last_reported = -1
 
