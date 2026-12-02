@@ -60,7 +60,7 @@ def _upload_tier_params(is_bot: bool, is_premium: bool) -> tuple:
     """
     if is_bot:
         return (
-            int(os.environ.get("VEKGRAM_UPLOAD_RATE_BOT", 64)),
+            int(os.environ.get("VEKGRAM_UPLOAD_RATE_BOT", 48)),
             min(int(os.environ.get("VEKGRAM_UPLOAD_POOL_BOT", 14)), POOL_SIZE),
         )
     if is_premium:
@@ -295,7 +295,7 @@ class SaveFile:
 
             next_batch_task = None
             _pacer = AdaptiveBucket(
-                rate=rate_limit, ceiling=rate_limit, burst=PACER_BURST, step=1.0
+                rate=rate_limit, ceiling=max(rate_limit, 300), burst=PACER_BURST, step=1.0
             )
             # every tier is paced: the bucket smooths bursts and backs the rate off
             # on every FLOOD_WAIT, so even the premium ceiling self-regulates instead

@@ -18,40 +18,48 @@ def make(monkeypatch, **kwargs):
     return AdaptiveBucket(rate=16, ceiling=100, burst=8, **kwargs), clock
 
 
-def test_the_first_flood_cuts_hard_and_a_herd_shaves_every_one(monkeypatch):
+def test_the_default_flood_backoff_is_a_gentle_085(monkeypatch):
+    # wzgram's convergence: a hard cut parks every flooded worker for the full
+    # FLOOD_WAIT and collapses throughput; x0.85 gated at 1/s settles instead
+    monkeypatch.delenv("VEKGRAM_FLOOD_BACKOFF", raising=False)
+    bucket, _ = make(monkeypatch)
+    assert bucket._backoff == 0.85
+
+
+def test_a_flood_lowers_the_rate_once_per_second(monkeypatch):
     bucket, clock = make(monkeypatch)
 
     bucket.on_flood()
-    assert bucket.rate == 16 * 0.70  # hard cut on the first flood of an episode
+    assert bucket.rate == 16 * 0.85  # one gentle cut, gated at 1/s
 
-    for _ in range(7):  # a herd inside the same second: small cut each, no 1/s wait
-        bucket.on_flood()
-    assert bucket.rate == pytest.approx(16 * 0.70 * 0.97 ** 7)
-
-    clock.now += 1.0  # a new second: a new episode, so the hard cut applies again
+    clock.now += 1.0  # a new second: the gate opens, another gentle cut applies
     bucket.on_flood()
-    assert bucket.rate == pytest.approx(16 * 0.70 ** 2 * 0.97 ** 7)
+    assert bucket.rate == pytest.approx(16 * 0.85 ** 2)
 
 
-def test_a_herd_of_floods_converges_fast_not_one_cut_per_second(monkeypatch):
-    # fail-before: with the old 1/s gate, 30 floods in one second applied a
-    # single 0.85 cut; the herd must converge the rate much further
+def test_a_herd_of_floods_in_one_second_applies_a_single_gentle_cut(monkeypatch):
+    # the 1/s gate is deliberate (the wzgram shape): a herd of FLOOD_WAITs inside
+    # one second must NOT stack cuts - one gentle x0.85 per second lets the rate
+    # settle just under the server's limit and hold there (start small, climb,
+    # maintain) instead of burst-then-drop
     bucket, clock = make(monkeypatch)
 
     for _ in range(30):
         bucket.on_flood()
 
-    assert bucket.rate < 16 * 0.85
-    assert bucket.rate == pytest.approx(16 * 0.70 * 0.97 ** 29)
+    assert bucket.rate == pytest.approx(16 * 0.85)
+    assert bucket.rate > 16 * 0.70  # a hard x0.70 episode cut would land lower
 
 
-def test_a_flood_drains_the_burst_so_the_refire_is_paced(monkeypatch):
+def test_a_flood_does_not_drain_the_burst_tokens(monkeypatch):
+    # the burst is intentionally left alone: the re-fire is paced by the lower
+    # rate itself; draining the tokens parked a synchronized herd after floods
     bucket, clock = make(monkeypatch)  # burst=8 tokens parked at start
     assert bucket.available == 8
 
     bucket.on_flood()
 
-    assert bucket.available <= bucket.rate
+    assert bucket.available == 8
 
 
 def test_the_rate_never_drops_below_the_floor(monkeypatch):
@@ -92,9 +100,9 @@ def test_no_raise_right_after_a_flood(monkeypatch):
     clock.now += 1.5
     bucket.on_success()
 
-    assert bucket.rate == 16 * 0.70
+    assert bucket.rate == 16 * 0.85
 
     clock.now += 0.5
     bucket.on_success()
 
-    assert bucket.rate == 16 * 0.70 + 0.5
+    assert bucket.rate == 16 * 0.85 + 0.5
