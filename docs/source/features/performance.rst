@@ -150,16 +150,19 @@ success the rate ramps back up slowly (+0.5/s after 2 s without floods), like th
 download pacer.
 
 Download tiers (``VEKGRAM_DL_POOL_*``, ``VEKGRAM_DL_WORKERS_*``, ``VEKGRAM_DL_RATE_*``,
-``VEKGRAM_DL_BURST_*``) default to 8 sessions / 6 workers / 48 rps / burst 8 for bots,
-10 / 6 / 150 / 35 for premium users and 6 / 4 / 24 / 8 for plain users; upload tiers
-(``VEKGRAM_UPLOAD_RATE_*``, ``VEKGRAM_UPLOAD_POOL_*``) default to 96 rps / 14 sessions for
-bots, 300 / 14 for premium and 48 / 12 for users, with the upload pacer burst at 8.
+``VEKGRAM_DL_BURST_*``) default to 8 sessions / 6 workers / 32 rps / burst 8 for bots,
+10 / 6 / 150 / 8 for premium users and 6 / 4 / 16 / 8 for plain users; upload tiers
+(``VEKGRAM_UPLOAD_RATE_*``, ``VEKGRAM_UPLOAD_POOL_*``) default to 64 rps / 14 sessions for
+bots, 300 / 14 for premium and 32 / 12 for users, with the upload pacer burst at 8.
 Since a download chunk is 1 MiB and an upload part is 512 KiB, the bot defaults cap a
-single transfer at ~48 MiB/s down and ~48 MiB/s up. **Keep the bursts small**: a big burst
-fires a herd of requests at transfer start, the server floods it, and the episode costs a
-full FLOOD_WAIT — measured, burst 32 at 64 rps collapses a 40 rps-limited server to
-~19 MiB/s, while burst 8 sustains ~37 MiB/s. All tiers are self-regulating: the pacers back
-off on floods, so raising the rates is safe.
+single transfer at ~32 MiB/s down and ~32 MiB/s up. Two rules keep the speed *maintained*
+rather than burst-then-drop (both sim-measured against a flood-answering server):
+**bursts stay ≤ 8** — a big burst fires a herd at transfer start, the server floods it, and
+the episode costs a full FLOOD_WAIT (burst 32 at 64 rps collapses a 40 rps server to
+~19 MiB/s; burst 8 sustains ~37 with ~1 flood) — and **the pacer ceiling equals the base
+rate**, so there is no ramp-up overshoot: the rate never climbs into the flood limit minutes
+into a transfer and then drops. The pacers still back off herd-aware on floods and ramp
+back up to the base rate, so raising the rates stays safe.
 
 Media and CDN pool sessions ping every ``VEKGRAM_MEDIA_PING_INTERVAL`` (30) seconds instead
 of every 5: a dozen pooled file connections do not need a 5 s keepalive each. The main session

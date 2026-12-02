@@ -416,7 +416,7 @@ async def test_the_download_pacer_enforces_the_configured_rate(tmp_path):
 
 
 async def test_a_bot_download_sustains_double_the_old_rate(tmp_path):
-    # bot default is 48 rps x 1 MiB: a 256 MiB file takes ~5.3 s on a quiet
+    # bot default is 32 rps x 1 MiB: a 256 MiB file takes ~8 s on a quiet
     # runner; the bound is loose enough for loaded CI runners
     # fails on the old tier even where a loaded runner inflates both sides.
     size = 256 * CHUNK
@@ -429,13 +429,13 @@ async def test_a_bot_download_sustains_double_the_old_rate(tmp_path):
     elapsed = time.monotonic() - started
 
     assert dc.served == size // CHUNK
-    assert elapsed < (size // CHUNK) / 48 * 4, (
-        f"{elapsed:.2f}s for {size // CHUNK} chunks at the 48 rps bot tier"
+    assert elapsed < (size // CHUNK) / 32 * 4, (
+        f"{elapsed:.2f}s for {size // CHUNK} chunks at the 32 rps bot tier"
     )
 
 
 async def test_a_bot_upload_sustains_double_the_old_rate(tmp_path):
-    # bot default is 96 parts/s x 512 KiB (~48 MiB/s): 256 parts take ~2.7 s.
+    # bot default is 64 parts/s x 512 KiB (~32 MiB/s): 256 parts take ~4 s.
     size = 128 * CHUNK
     dc = FakeDC(size, step=0.0)  # pacer-only timing, see the download test
     client = make_client(dc, bot=True)
@@ -448,8 +448,8 @@ async def test_a_bot_upload_sustains_double_the_old_rate(tmp_path):
     elapsed = time.monotonic() - started
 
     assert dc.served == size // UPLOAD_PART
-    assert elapsed < (size // UPLOAD_PART) / 96 * 4, (
-        f"{elapsed:.2f}s for {size // UPLOAD_PART} parts at the 96 rps bot tier"
+    assert elapsed < (size // UPLOAD_PART) / 64 * 4, (
+        f"{elapsed:.2f}s for {size // UPLOAD_PART} parts at the 64 rps bot tier"
     )
 
 

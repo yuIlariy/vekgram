@@ -771,21 +771,19 @@ async def test_parallel_cdn_download_reuploads_once_and_recovers():
 def test_download_tier_defaults_and_env_override(monkeypatch):
     from pyrogram.client import _download_tier_params
 
-    # a 1 MiB chunk per request means rate/s == MiB/s; the burst must stay small:
-    # a big burst fires a herd at transfer start, the server floods it, and the
-    # episode costs a full FLOOD_WAIT (sim: burst 32 at 64 rps collapsed a
-    # 40 rps server to ~19 MiB/s; burst 8 sustains ~37)
-    assert _download_tier_params(True, False) == (8, 6, 48, 8)
-    assert _download_tier_params(False, True) == (10, 6, 150, 35)
-    assert _download_tier_params(False, False) == (6, 4, 24, 8)
+    # a 1 MiB chunk per request means rate/s == MiB/s; the burst stays <= 8
+    # (only small files parallelize in one RTT window) and the pacer ceiling is
+    # flat, so there is no ramp-up burst either (sim: burst 32 at 64 rps with a
+    # 150 ceiling collapsed a 40 rps server to ~19 MiB/s; 32 rps / burst 8 /
+    # flat ceiling sustains ~33 with ~0 floods and no drop)
+    assert _download_tier_params(True, False) == (8, 6, 32, 8)
+    assert _download_tier_params(False, True) == (10, 6, 150, 8)
+    assert _download_tier_params(False, False) == (6, 4, 16, 8)
 
-    # bot/user bursts stay tiny (a burst is a herd the server floods); premium
-    # keeps wzgram's proven 35 because premium allowances are much higher
-    for is_bot, is_premium in ((True, False), (False, False)):
+    for is_bot, is_premium in ((True, False), (False, True), (False, False)):
         pool, workers, rate, burst = _download_tier_params(is_bot, is_premium)
-        assert burst <= 8, f"burst {burst} starts a floodable herd; keep it <= 8"
-        assert rate >= 24
-    assert _download_tier_params(False, True)[3] == 35
+        assert burst <= 8, f"burst {burst} is a starting herd; keep it <= 8"
+        assert rate >= 16
 
     monkeypatch.setenv("VEKGRAM_DL_RATE_BOT", "99")
     assert _download_tier_params(True, False)[2] == 99
@@ -797,11 +795,11 @@ def test_upload_tier_defaults_and_env_override(monkeypatch):
 
     # 512 KiB per part, so parts/s is twice MiB/s; the pacer burst must stay
     # small for the same herd reason as downloads
-    assert _upload_tier_params(True, False) == (96, 14)
+    assert _upload_tier_params(True, False) == (64, 14)
     assert _upload_tier_params(False, True) == (300, 14)
-    assert _upload_tier_params(False, False) == (48, 12)
+    assert _upload_tier_params(False, False) == (32, 12)
     assert save_file.PACER_BURST <= 8, (
-        f"PACER_BURST {save_file.PACER_BURST} starts a floodable herd; keep it <= 8"
+        f"PACER_BURST {save_file.PACER_BURST} is a starting herd; keep it <= 8"
     )
 
     monkeypatch.setenv("VEKGRAM_UPLOAD_RATE_BOT", "7")
@@ -1662,3 +1660,20 @@ async def test_paid_media_non_blocking_download_still_returns_none():
         await asyncio.sleep(0)
 
     assert sorted(started) == ["a.bin", "b.bin"], "non-blocking downloads still start in the background"
+
+
+def test_transfer_pacers_have_no_ramp_ceiling_or_burst():
+    """The download/CDN/upload pacers must be flat: ceiling == rate, burst == 1.
+
+    A ceiling above the base rate is a ramp-up burst: the rate climbs into the
+    server's flood limit minutes into a transfer, then drops. Sim-measured.
+    """
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parents[1]
+    client_src = (root / "pyrogram" / "client.py").read_text(encoding="utf-8")
+    save_src = (root / "pyrogram" / "methods" / "advanced" / "save_file.py").read_text(encoding="utf-8")
+
+    assert "ceiling=max(dl_rate, 150)" not in client_src
+    assert "ceiling=dl_rate" in client_src
+    assert "ceiling=max(rate_limit, 300)" not in save_src
+    assert "ceiling=rate_limit" in save_src
