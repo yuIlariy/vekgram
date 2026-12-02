@@ -486,3 +486,51 @@ async def test_a_flooded_download_still_finishes_and_every_chunk_is_served(tmp_p
     assert dc.remaining_floods == 0
     assert dc.served == size // CHUNK
     assert (tmp_path / "f.bin").stat().st_size == size
+
+
+class ServerBucketDC(FakeDC):
+    """Models a server-side token bucket: `rate` req/s after a `burst`; requests
+    beyond that get FLOOD_WAIT_<amount>, like the real servers under load."""
+
+    def __init__(self, *args, server_rate=40, server_burst=16, flood_amount=8, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.rate = server_rate
+        self.burst = server_burst
+        self.tokens = float(server_burst)
+        self.flood_amount = flood_amount
+        self.last = time.monotonic()
+        self.floods = 0
+
+    def _answer(self, query):
+        from pyrogram import raw
+        from pyrogram.errors import FloodWait
+
+        inner = getattr(query, "query", query)
+        now = time.monotonic()
+        self.tokens = min(self.burst, self.tokens + (now - self.last) * self.rate)
+        self.last = now
+        if isinstance(inner, raw.functions.upload.GetFile):
+            if self.tokens < 1:
+                self.floods += 1
+                raise FloodWait(value=self.flood_amount, rpc_name="upload.GetFile")
+            self.tokens -= 1
+        return super()._answer(query)
+
+
+async def test_a_flood_herd_does_not_collapse_the_transfer(tmp_path):
+    # server allows 40 rps and answers FLOOD_WAIT_8 past it; the bot tier starts
+    # at 64 rps, so the pacer must converge below 40 fast. With the old 1/s-gated
+    # backoff this produced ~60 floods and collapsed to ~7 MiB/s; the herd-aware
+    # backoff keeps it under 30 while still finishing.
+    size = 192 * CHUNK
+    dc = ServerBucketDC(size, step=0.0, server_rate=40, server_burst=16, flood_amount=8)
+    client = make_client(dc, bot=True)
+
+    await asyncio.wait_for(download_to(client, size, tmp_path / "f.bin"), timeout=120)
+
+    assert dc.served == size // CHUNK
+    assert (tmp_path / "f.bin").stat().st_size == size
+    assert dc.floods < 30, (
+        f"{dc.floods} floods against a 40 rps server; the herd-aware backoff should "
+        "converge the pacer below the server rate after the first episode"
+    )

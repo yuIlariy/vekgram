@@ -141,8 +141,12 @@ sleeps to that deadline plus up to 1 s of jitter, so a herd of flooded workers r
 staggered instead of in one synchronized burst. The same gate exists per session for 5xx /
 timeout retries and for connection resets, and per CDN transfer for ``GetCdnFile`` floods —
 which is what stops a ``-503`` storm from being retried in lockstep. Any 5xx (500/502/503/504…)
-is retried through that gate; only non-5xx RPC errors surface immediately. The CDN rate bucket
-is adaptive too: it backs off on every flood and ramps back up on success, like the direct
+is retried through that gate; only non-5xx RPC errors surface immediately. The transfer pacers
+are adaptive and herd-aware: the first FLOOD_WAIT of an episode cuts the rate hard
+(×``VEKGRAM_FLOOD_BACKOFF``, default 0.70), every further flood inside the same second shaves
+×0.97, and the burst is drained so the re-fire is paced rather than a synchronized herd — that
+is what keeps a high default rate from collapsing into repeated full-length flood waits. On
+success the rate ramps back up slowly (+0.5/s after 2 s without floods), like the direct
 download pacer.
 
 Download tiers (``VEKGRAM_DL_POOL_*``, ``VEKGRAM_DL_WORKERS_*``, ``VEKGRAM_DL_RATE_*``,
