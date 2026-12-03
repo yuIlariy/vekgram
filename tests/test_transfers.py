@@ -34,6 +34,7 @@ from pyrogram import raw, enums, types, Client, utils
 from pyrogram.crypto import aes
 from pyrogram.errors import CDNFileHashMismatch, ServiceUnavailable
 from pyrogram.file_id import FileType, FileId
+from pyrogram.client import TransferMetrics
 from tests.e2e import FakeDC, document, make_client as make_e2e_client
 
 
@@ -69,6 +70,7 @@ class FakeClient:
         self.get_file_semaphore = asyncio.Semaphore(1)
         self._media_pool_demand = {}
         self.me = SimpleNamespace(is_bot=True, is_premium=False)
+        self.transfer_metrics = TransferMetrics()
         self.session = FakeSession(chunks)
         try:
             self.loop = asyncio.get_running_loop()
@@ -770,6 +772,7 @@ async def test_parallel_cdn_download_reuploads_once_and_recovers():
 
 def test_download_tier_defaults_and_env_override(monkeypatch):
     from pyrogram.client import _download_tier_params
+    from pyrogram.session.session import Session
 
     # a 1 MiB chunk per request means rate/s == MiB/s; these are wzgram's exact
     # tiers - the base rate starts small (16 rps bot) so a transfer begins
@@ -778,9 +781,10 @@ def test_download_tier_defaults_and_env_override(monkeypatch):
     # high ceiling and holds at the server's limit (sim: 16 rps base / burst 8 /
     # ceiling 150 holds 21.9-35.9 MiB/s with 0-6 floods against 24/40/64 rps
     # servers - wzgram's sustained 19.4+ MB/s on bots)
-    assert _download_tier_params(True, False) == (5, 3, 16, 8)
-    assert _download_tier_params(False, True) == (6, 4, 150, 35)
-    assert _download_tier_params(False, False) == (5, 3, 8, 8)
+    workers = Session.MAX_INFLIGHT_MEDIA
+    assert _download_tier_params(True, False) == (6, workers, 16, 8)
+    assert _download_tier_params(False, True) == (6, workers, 150, 35)
+    assert _download_tier_params(False, False) == (6, workers, 8, 8)
 
     for is_bot, is_premium in ((True, False), (False, True), (False, False)):
         pool, workers, rate, burst = _download_tier_params(is_bot, is_premium)
@@ -790,6 +794,8 @@ def test_download_tier_defaults_and_env_override(monkeypatch):
 
     monkeypatch.setenv("VEKGRAM_DL_RATE_BOT", "99")
     assert _download_tier_params(True, False)[2] == 99
+    monkeypatch.setenv("VEKGRAM_DL_WORKERS_BOT", "99")
+    assert _download_tier_params(True, False)[1] == Session.MAX_INFLIGHT_MEDIA
 
 
 def test_upload_tier_defaults_and_env_override(monkeypatch):
@@ -1681,8 +1687,8 @@ def test_transfer_pacers_match_the_wzgram_shape():
     client_src = (root / "pyrogram" / "client.py").read_text(encoding="utf-8")
     save_src = (root / "pyrogram" / "methods" / "advanced" / "save_file.py").read_text(encoding="utf-8")
 
-    assert client_src.count("ceiling=max(dl_rate, 150)") == 1  # direct path only
-    assert "ceiling=dl_rate, burst=dl_burst" in client_src  # CDN pacer is flat
-    assert "ceiling=max(rate_limit, 300)" in save_src  # upload pacer climbs
+    assert 'self, "download", dl_rate, max(dl_rate, 150), dl_burst' in client_src
+    assert 'self, "cdn-download", dl_rate, dl_rate, dl_burst' in client_src
+    assert 'self, "upload", rate_limit, max(rate_limit, 300), PACER_BURST' in save_src
     assert "_paced = _is_bot or not _is_premium" in client_src
     assert "_paced = is_bot or not is_premium" in save_src

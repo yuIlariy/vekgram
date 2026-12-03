@@ -135,13 +135,13 @@ Transfers and caches
     :header: Argument, Default, What it does
     :widths: 35 15 50
 
-    ``max_concurrent_transmissions``, ``16``, "uploads and downloads running at once"
+    ``max_concurrent_transmissions``, ``16``, "process-wide upload and download slots per event loop"
     ``max_message_cache_size``, ``1000``, "messages held in memory"
     ``max_topic_cache_size``, ``1000``, "forum topics held in memory"
 
-Memory budgets that are process-wide rather than per client — read-ahead, in-flight media,
-the peer cache — are environment variables instead, and are listed in
-:doc:`/features/performance`.
+Transfer concurrency and memory budgets shared on an event loop — transfer slots, read-ahead,
+and disk writes — are environment variables instead, and are listed in
+:doc:`/features/performance`. ``VEKGRAM_MAX_INFLIGHT_MEDIA`` remains a per-connection cap.
 
 Conversations
 -------------

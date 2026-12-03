@@ -24,7 +24,12 @@ FAST = 0.0005
 
 
 def clients(dc, count, **kwargs):
-    return [make_client(dc, f"e2e{i}", **kwargs) for i in range(count)]
+    # Keep tier pacing out of latency/memory benchmarks; pacing behavior has
+    # dedicated tests, while these tests measure worker and I/O concurrency.
+    return [
+        make_client(dc, f"e2e{i}", premium=True, **kwargs)
+        for i in range(count)
+    ]
 
 
 async def run_streams(dc, count, client_count=1, verify=False):
