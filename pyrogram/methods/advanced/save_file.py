@@ -33,7 +33,6 @@ from pyrogram import StopTransmission
 from pyrogram import raw
 from pyrogram import utils
 from pyrogram.errors import RPCError, Flood
-from pyrogram.methods.rate_limiter import AdaptiveBucket
 from pyrogram.session import Session
 
 log = logging.getLogger(__name__)
@@ -48,6 +47,13 @@ STALL_TIMEOUT = int(os.environ.get("VEKGRAM_UPLOAD_STALL_TIMEOUT", 900))
 READ_BUFFER = 4 * 1024 * 1024
 MAX_BATCH = 4 * 1024 * 1024
 PACER_BURST = 16  # wzgram's value: lets small uploads parallelize in one RTT window
+UPLOAD_WORKERS_PER_SESSION = max(
+    1,
+    min(
+        int(os.environ.get("VEKGRAM_UPLOAD_WORKERS_PER_SESSION", Session.MAX_INFLIGHT_MEDIA)),
+        Session.MAX_INFLIGHT_MEDIA,
+    ),
+)
 
 
 def _upload_tier_params(is_bot: bool, is_premium: bool) -> tuple:
@@ -112,6 +118,7 @@ class SaveFile:
         file_part: int = 0,
         progress: Optional[Callable] = None,
         progress_args: tuple = (),
+        priority: int = 0,
     ):
         """Upload a file onto Telegram servers, without sending the message to anyone.
 
@@ -135,15 +142,23 @@ class SaveFile:
             progress_args (``tuple``, *optional*):
                 Extra arguments for the progress callback.
 
+            priority (``int``, *optional*):
+                Upload queue priority. Higher values are admitted before queued
+                lower-priority uploads when the shared upload budget is full.
+
         Returns:
             ``InputFile | InputFileBig``: On success.
 
         Raises:
             RPCError: In case of a Telegram RPC error.
         """
-        from pyrogram.client import ReadAhead
+        from pyrogram.client import ReadAhead, transfer_flood_gate, transfer_pacer
 
-        async with self.save_file_semaphore:
+        queue_started = time.monotonic()
+        async with self.save_file_semaphore.acquire(priority):
+            self.transfer_metrics.add(
+                "upload_queue_wait_seconds", time.monotonic() - queue_started
+            )
             if path is None:
                 return None
 
@@ -157,17 +172,15 @@ class SaveFile:
                     try:
                         await _send_part(session, data)
                         _acked[0] += 1
+                        self.transfer_metrics.add("upload_bytes", len(data.bytes))
                         _pacer.on_success()
                     finally:
                         data = None
                         budget.release()
 
-            _flood_until = 0.0
-            _flood_gate = asyncio.Lock()
-            _flood_warned = False
+            _flood_gate = transfer_flood_gate(self, "upload")
 
             async def _send_part(session, data):
-                nonlocal _flood_until, _flood_warned
                 for attempt in range(MAX_RETRIES):
                     try:
                         if not await session.invoke(
@@ -193,31 +206,24 @@ class SaveFile:
                         delay = min(2 ** attempt, 30)
                         err_str = str(e)
                         if isinstance(e, Flood):
-                            if isinstance(e.value, int):
-                                delay = min(e.value, 300)
+                            delay = max(0, e.value)
+                            self.transfer_metrics.add("flood_waits")
+                            self.transfer_metrics.add("flood_wait_seconds", delay)
+                            self.transfer_metrics.add("retries")
                             _pacer.on_flood()
-                            # the pacer's on_flood already cut the rate and every
-                            # worker re-acquires it before the retry, so the
-                            # re-fire is paced, not a herd. The gate here only
-                            # keeps the log to one warning per flood episode.
-                            # wzgram sleeps exactly `delay`.
-                            async with _flood_gate:
-                                _now = time.monotonic()
-                                if _flood_until <= _now:
-                                    _flood_warned = False
-                                _flood_until = max(_flood_until, _now + delay)
-                                warn = not _flood_warned
-                                _flood_warned = True
+                            warn = await _flood_gate.arm(delay)
                             (log.warning if warn else log.debug)(
                                 "Retrying upload part (attempt %d/%d): %s",
                                 attempt + 1, MAX_RETRIES, err_str[:120],
                             )
+                            await _flood_gate.wait(delay)
                         else:
+                            self.transfer_metrics.add("retries")
                             log.warning(
                                 "Retrying upload part (attempt %d/%d): %s",
                                 attempt + 1, MAX_RETRIES, err_str[:120],
                             )
-                        await asyncio.sleep(delay)
+                            await asyncio.sleep(delay)
 
             async def read_batch():
                 batch_size = min(PART_SIZE * n_workers, MAX_BATCH)
@@ -258,7 +264,8 @@ class SaveFile:
 
             file_total_parts = int(math.ceil(file_size / part_size))
             is_big = file_size > 10 * 1024 * 1024
-            pool_cap = max(1, math.ceil((file_total_parts - file_part) / 2))
+            remaining_parts = file_total_parts - file_part
+            pool_cap = max(1, math.ceil(remaining_parts / UPLOAD_WORKERS_PER_SESSION))
             rate_limit, tier_pool = _upload_tier_params(is_bot, is_premium)
             pool_size = min(tier_pool, pool_cap)
 
@@ -280,7 +287,10 @@ class SaveFile:
 
                 _acked = [0]
 
-                n_workers = len(pool) * 2
+                n_workers = min(
+                    len(pool) * UPLOAD_WORKERS_PER_SESSION,
+                    max(1, remaining_parts),
+                )
                 queue = asyncio.Queue(n_workers)
                 budget = ReadAhead(self.read_ahead_slots)
                 workers = [
@@ -292,8 +302,8 @@ class SaveFile:
                 raise
 
             next_batch_task = None
-            _pacer = AdaptiveBucket(
-                rate=rate_limit, ceiling=max(rate_limit, 300), burst=PACER_BURST, step=1.0
+            _pacer = transfer_pacer(
+                self, "upload", rate_limit, max(rate_limit, 300), PACER_BURST
             )
             # bots and plain users are paced; premium users have the bandwidth
             # and are left unpaced - wzgram's exact rule
@@ -414,6 +424,7 @@ class SaveFile:
             except StopTransmission:
                 raise
             except Exception as e:
+                self.transfer_metrics.add("errors")
                 log.exception(e)
                 raise
             else:

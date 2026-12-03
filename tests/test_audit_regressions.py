@@ -2073,6 +2073,7 @@ def _upload_capturing_client(base):
 
     class _Client(base):
         sent = None
+        save_file_priorities = []
         parse_mode = enums.ParseMode.DISABLED
 
         def rnd_id(self):
@@ -2082,6 +2083,7 @@ def _upload_capturing_client(base):
             return raw.types.InputPeerSelf()
 
         async def save_file(self, path, **kwargs):
+            _Client.save_file_priorities.append(kwargs.get("priority", 0))
             if path is None:
                 return None
 
@@ -2158,6 +2160,24 @@ async def test_sending_a_nameless_buffer_names_it_on_the_wire():
     assert name_of(media) == "sticker.webp", (
         "send_sticker has no file_name parameter, so the fallback is the only way"
     )
+
+
+async def test_send_document_forwards_upload_priority():
+    import io as _io
+
+    from pyrogram.methods.messages.send_document import SendDocument
+
+    client = _upload_capturing_client(SendDocument)
+
+    with pytest.raises(_CapturedUpload):
+        await client.send_document(
+            1,
+            _io.BytesIO(b"generated"),
+            thumb=_io.BytesIO(b"thumb"),
+            priority=7,
+        )
+
+    assert client.save_file_priorities == [7, 7]
 
 
 def test_something_that_is_not_a_name_falls_back():

@@ -1,4 +1,5 @@
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -9,7 +10,7 @@ import pyrogram.session.session as session_mod
 from pyrogram import raw
 from pyrogram.dispatcher import Dispatcher
 from pyrogram.errors import FloodWait
-from pyrogram.methods.rate_limiter import RateLimiter
+from pyrogram.methods.rate_limiter import FloodWaitGate, RateLimiter
 from pyrogram.methods.utilities.start import enable_default_bot_rate_limiter
 from pyrogram.session.session import Session
 from tests.e2e import FakeDC, document, make_client as make_e2e_client
@@ -28,6 +29,26 @@ class Asyncio:
     async def sleep(self, delay, *args):
         if delay:
             self.slept.append(delay)
+        await asyncio.sleep(0)
+
+
+class InstantFloodWaitGate:
+    def __init__(self, slept):
+        self.slept = slept
+        self.until = 0.0
+        self.warned = False
+
+    async def arm(self, amount):
+        now = time.monotonic()
+        if self.until <= now:
+            self.warned = False
+        self.until = max(self.until, now + amount)
+        warn = not self.warned
+        self.warned = True
+        return warn
+
+    async def wait(self, amount):
+        self.slept.append(amount)
         await asyncio.sleep(0)
 
 
@@ -74,19 +95,70 @@ async def test_priority_semaphore_async_with_and_value():
 # ------------------------------------------------------- concurrency limits
 
 
-def test_transfer_limits_split_and_env_tunable(monkeypatch):
+def test_transfer_limits_are_shared_and_env_tunable(monkeypatch):
     monkeypatch.setenv("VEKGRAM_MAX_CONCURRENT_DOWNLOADS", "3")
     monkeypatch.setenv("VEKGRAM_MAX_CONCURRENT_UPLOADS", "5")
-    c = pyrogram.Client("limits", api_id=1, api_hash="x", in_memory=True)
-    assert c.get_file_semaphore.value == 3
-    assert c.save_file_semaphore.value == 5
-    assert c.max_concurrent_transmissions == 16  # untouched fallback
+    loop = asyncio.new_event_loop()
+    try:
+        c = pyrogram.Client("limits", api_id=1, api_hash="x", in_memory=True, loop=loop)
+        assert c.get_file_semaphore.value == 3
+        assert c.save_file_semaphore.value == 5
+        assert c.max_concurrent_transmissions == 16
 
-    monkeypatch.delenv("VEKGRAM_MAX_CONCURRENT_DOWNLOADS")
-    monkeypatch.delenv("VEKGRAM_MAX_CONCURRENT_UPLOADS")
-    c2 = pyrogram.Client("limits2", api_id=1, api_hash="x", in_memory=True)
-    assert c2.get_file_semaphore.value == 16
-    assert c2.save_file_semaphore.value == 16
+        monkeypatch.delenv("VEKGRAM_MAX_CONCURRENT_DOWNLOADS")
+        monkeypatch.delenv("VEKGRAM_MAX_CONCURRENT_UPLOADS")
+        c2 = pyrogram.Client("limits2", api_id=1, api_hash="x", in_memory=True, loop=loop)
+        assert c2.get_file_semaphore is c.get_file_semaphore
+        assert c2.save_file_semaphore is c.save_file_semaphore
+        assert c2.get_file_semaphore.value == 3
+        assert c2.save_file_semaphore.value == 5
+    finally:
+        loop.close()
+
+
+async def test_transfer_pacers_and_flood_gates_are_shared_per_account():
+    first = pyrogram.Client("account-a1", api_id=1, api_hash="x", in_memory=True)
+    second = pyrogram.Client("account-a2", api_id=1, api_hash="x", in_memory=True)
+    other = pyrogram.Client("account-b", api_id=1, api_hash="x", in_memory=True)
+    first.me = SimpleNamespace(id=42)
+    second.me = SimpleNamespace(id=42)
+    other.me = SimpleNamespace(id=43)
+
+    assert client_mod.transfer_pacer(first, "upload", 32, 300, 16) is (
+        client_mod.transfer_pacer(second, "upload", 32, 300, 16)
+    )
+    assert client_mod.transfer_flood_gate(first, "upload") is (
+        client_mod.transfer_flood_gate(second, "upload")
+    )
+    assert client_mod.transfer_pacer(first, "upload", 32, 300, 16) is not (
+        client_mod.transfer_pacer(other, "upload", 32, 300, 16)
+    )
+
+
+async def test_flood_wait_gate_honors_latest_deadline_and_adds_jitter():
+    class Clock:
+        def __init__(self):
+            self.now = 0.0
+            self.sleeps = []
+
+        def monotonic(self):
+            return self.now
+
+        async def sleep(self, delay):
+            self.sleeps.append(delay)
+            self.now += delay
+            await asyncio.sleep(0)
+
+    clock = Clock()
+    gate = FloodWaitGate(clock=clock.monotonic, sleep=clock.sleep)
+    assert await gate.arm(10) is True
+    assert await gate.arm(20) is False
+    await gate.wait(10)
+
+    assert clock.now >= 20
+    assert 20 in clock.sleeps
+    assert 0 < clock.sleeps[-1] <= 1
+    assert await gate.arm(1) is True
 
 
 async def test_read_ahead_budget_is_shared_per_loop():
@@ -226,9 +298,10 @@ def test_bots_get_default_rate_limiter_users_do_not():
 class FloodDC(FakeDC):
     """FakeDC that answers the first `floods` GetFile calls with FLOOD_WAIT."""
 
-    def __init__(self, file_size, floods, **kw):
+    def __init__(self, file_size, floods, wait=5, **kw):
         super().__init__(file_size, **kw)
         self.floods = floods
+        self.wait = wait
         self.getfile_calls = 0
 
     def _answer(self, query):
@@ -236,7 +309,7 @@ class FloodDC(FakeDC):
         if isinstance(inner, raw.functions.upload.GetFile):
             self.getfile_calls += 1
             if self.getfile_calls <= self.floods:
-                raise FloodWait(value=5, rpc_name="upload.GetFile")
+                raise FloodWait(value=self.wait, rpc_name="upload.GetFile")
         return super()._answer(query)
 
 
@@ -244,11 +317,10 @@ async def test_download_flood_waits_are_gated_and_staggered(monkeypatch, caplog)
     import logging
 
     slept = []
-    # record sleeps from both levels that can answer a flooded GetFile:
-    # workers invoke with sleep_threshold=0 (gate in client.get_file), the
-    # first chunk with sleep_threshold=30 (gate in Session._invoke)
+    # Record the transfer gate without making this test sleep for five seconds.
     monkeypatch.setattr(client_mod, "asyncio", Asyncio(slept))
     monkeypatch.setattr(session_mod, "asyncio", Asyncio(slept))
+    monkeypatch.setattr(client_mod, "FloodWaitGate", lambda: InstantFloodWaitGate(slept))
 
     dc = FloodDC(SIZE, floods=3, step=0)
     client = make_e2e_client(dc, sessions=4, premium=True)  # premium: no pacer sleeps
@@ -265,6 +337,11 @@ async def test_download_flood_waits_are_gated_and_staggered(monkeypatch, caplog)
             total += len(chunk)
 
     assert total == SIZE
+    metrics = client.transfer_metrics.snapshot()
+    assert metrics["download_bytes"] == SIZE
+    assert metrics["flood_waits"] == 3
+    assert metrics["flood_wait_seconds"] == 15
+    assert metrics["retries"] == 3
     assert dc.getfile_calls == SIZE // CHUNK + 3  # every chunk served, 3 of them flooded first
     flood_sleeps = [s for s in slept if 4 <= s <= 6]
     assert len(flood_sleeps) == 3, (
@@ -280,12 +357,28 @@ async def test_download_flood_waits_are_gated_and_staggered(monkeypatch, caplog)
             if r.name == logger and 'required by "upload.GetFile"' in r.getMessage()
         )
 
-    # the first GetFile goes through the session-level gate, the rest through
-    # the transfer-level one: one warning per gate per episode, not per waiter
+    # one account-wide gate warns once per episode, not once per waiter
     assert warnings("pyrogram.session.session") <= 1
     assert warnings("pyrogram.client") == 1, (
         f"flooded workers must produce one warning per episode:\n{caplog.text}"
     )
+
+
+async def test_download_honors_flood_waits_over_30_seconds(monkeypatch):
+    slept = []
+    monkeypatch.setattr(client_mod, "FloodWaitGate", lambda: InstantFloodWaitGate(slept))
+    dc = FloodDC(SIZE, floods=1, wait=42, step=0)
+    client = make_e2e_client(dc, "long-flood", sessions=4, premium=True)
+
+    total = 0
+    async for chunk in client.get_file(document(), SIZE):
+        total += len(chunk)
+
+    assert total == SIZE
+    assert slept == [42]
+    metrics = client.transfer_metrics.snapshot()
+    assert metrics["flood_wait_seconds"] == 42
+    assert metrics["errors"] == 0
 
 
 # ------------------------------------------------------------- cdn floods
@@ -314,6 +407,7 @@ async def test_cdn_flood_waits_are_gated_and_staggered(monkeypatch, caplog):
     slept = []
     monkeypatch.setattr(client_mod, "asyncio", Asyncio(slept))
     monkeypatch.setattr(session_mod, "asyncio", Asyncio(slept))
+    monkeypatch.setattr(client_mod, "FloodWaitGate", lambda: InstantFloodWaitGate(slept))
 
     dc = FloodCdnDC(SIZE, SIZE, floods=3, seed_hashes=True)
     client = make_e2e_client(dc, sessions=4, premium=True)

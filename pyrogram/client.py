@@ -63,7 +63,7 @@ from pyrogram.errors import (
 )
 from pyrogram.handlers.handler import Handler
 from pyrogram.methods import Methods
-from pyrogram.methods.rate_limiter import AdaptiveBucket
+from pyrogram.methods.rate_limiter import AdaptiveBucket, FloodWaitGate
 from pyrogram.qrlogin import QRLogin
 from pyrogram.session import Auth, Session
 from pyrogram.storage import SQLiteStorage, Storage
@@ -123,6 +123,15 @@ def get_handler_executor() -> ThreadPoolExecutor:
 
 
 _transfer_budgets: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+_transfer_resources: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def _resources_for_loop(loop: asyncio.AbstractEventLoop) -> dict:
+    resources = _transfer_resources.get(loop)
+    if resources is None:
+        resources = {"semaphores": {}, "pacers": {}, "flood_gates": {}}
+        _transfer_resources[loop] = resources
+    return resources
 
 
 def transfer_budget(size: int, name: str = "") -> asyncio.Semaphore:
@@ -144,6 +153,90 @@ def transfer_budget(size: int, name: str = "") -> asyncio.Semaphore:
         budgets[key] = budget
 
     return budget
+
+
+class TransferMetrics:
+    """Counters for transfer throughput, queueing, flood waits, and failures."""
+
+    def __init__(self):
+        self._values = {
+            "download_bytes": 0,
+            "upload_bytes": 0,
+            "download_queue_wait_seconds": 0.0,
+            "upload_queue_wait_seconds": 0.0,
+            "flood_waits": 0,
+            "flood_wait_seconds": 0.0,
+            "retries": 0,
+            "errors": 0,
+        }
+
+    def add(self, name: str, value=1) -> None:
+        self._values[name] += value
+
+    def snapshot(self) -> dict:
+        return dict(self._values)
+
+
+def transfer_priority_budget(
+    loop: asyncio.AbstractEventLoop, size: int, name: str
+) -> "PrioritySemaphore":
+    """Return one transfer-slot budget per event loop, shared by its clients."""
+    resources = _resources_for_loop(loop)
+    budgets = resources["semaphores"]
+    budget = budgets.get(name)
+
+    if budget is None:
+        budget = PrioritySemaphore(size)
+        budgets[name] = budget
+    elif budget.capacity != size:
+        log.warning(
+            "Transfer budget %s is already configured for %d concurrent jobs; "
+            "the first client on this event loop sets the process-wide limit",
+            name,
+            budget.capacity,
+        )
+
+    return budget
+
+
+def transfer_pacer(
+    client: "Client",
+    name: str,
+    rate: float,
+    ceiling: float,
+    burst: float,
+) -> AdaptiveBucket:
+    """Share an adaptive request-rate budget across clients for one account."""
+    account_id = getattr(getattr(client, "me", None), "id", None)
+    if account_id is None:
+        account_id = ("client", getattr(client, "name", id(client)))
+
+    pacers = _resources_for_loop(client.loop)["pacers"]
+    key = (name, account_id)
+    pacer = pacers.get(key)
+
+    if pacer is None:
+        pacer = AdaptiveBucket(rate=rate, ceiling=ceiling, burst=burst)
+        pacers[key] = pacer
+
+    return pacer
+
+
+def transfer_flood_gate(client: "Client", name: str) -> FloodWaitGate:
+    """Return an account-wide flood-wait gate for this transfer method."""
+    account_id = getattr(getattr(client, "me", None), "id", None)
+    if account_id is None:
+        account_id = ("client", getattr(client, "name", id(client)))
+
+    gates = _resources_for_loop(client.loop)["flood_gates"]
+    key = (name, account_id)
+    gate = gates.get(key)
+
+    if gate is None:
+        gate = FloodWaitGate()
+        gates[key] = gate
+
+    return gate
 
 
 class _PriorityLease:
@@ -180,7 +273,8 @@ class PrioritySemaphore:
     """
 
     def __init__(self, value: int):
-        self._value = max(0, int(value))
+        self.capacity = max(0, int(value))
+        self._value = self.capacity
         self._waiters = []  # heap of (-priority, seq, future)
         self._seq = 0
 
@@ -356,29 +450,42 @@ def _download_tier_params(is_bot: bool, is_premium: bool) -> tuple:
     """Per-account download tier: (pool sessions, workers per session, GetFile rate/s, burst).
 
     Each chunk is 1 MiB, so the rate in requests/s is also the ceiling in MiB/s.
-    These are wzgram's exact tiers: the base rate starts small (16 rps for bots,
+    These retain wzgram's rate tiers: the base rate starts small (16 rps for bots,
     so a transfer begins gently under the server's limit, not as a herd) and the
     pacer then climbs to its high ceiling and holds at the server's limit; on
     FLOOD_WAIT the rate is cut x0.85 at most once per second, so it converges
-    smoothly just under the limit instead of bursting and dropping.
+    smoothly just under the limit instead of bursting and dropping. Worker
+    counts default to the per-connection in-flight cap, which benchmarked faster
+    on high-latency links without increasing the request-rate ceiling.
     """
+    workers = max(
+        1,
+        min(
+            int(os.environ.get("VEKGRAM_DL_WORKERS_PER_SESSION", Session.MAX_INFLIGHT_MEDIA)),
+            Session.MAX_INFLIGHT_MEDIA,
+        ),
+    )
+
+    def tier_workers(name: str) -> int:
+        return max(1, min(int(os.environ.get(name, workers)), Session.MAX_INFLIGHT_MEDIA))
+
     if is_bot:
         return (
-            int(os.environ.get("VEKGRAM_DL_POOL_BOT", 5)),
-            int(os.environ.get("VEKGRAM_DL_WORKERS_BOT", 3)),
+            int(os.environ.get("VEKGRAM_DL_POOL_BOT", 6)),
+            tier_workers("VEKGRAM_DL_WORKERS_BOT"),
             int(os.environ.get("VEKGRAM_DL_RATE_BOT", 16)),
             int(os.environ.get("VEKGRAM_DL_BURST_BOT", 8)),
         )
     if is_premium:
         return (
             int(os.environ.get("VEKGRAM_DL_POOL_PREMIUM", 6)),
-            int(os.environ.get("VEKGRAM_DL_WORKERS_PREMIUM", 4)),
+            tier_workers("VEKGRAM_DL_WORKERS_PREMIUM"),
             int(os.environ.get("VEKGRAM_DL_RATE_PREMIUM", 150)),
             int(os.environ.get("VEKGRAM_DL_BURST_PREMIUM", 35)),
         )
     return (
-        int(os.environ.get("VEKGRAM_DL_POOL_USER", 5)),
-        int(os.environ.get("VEKGRAM_DL_WORKERS_USER", 3)),
+        int(os.environ.get("VEKGRAM_DL_POOL_USER", 6)),
+        tier_workers("VEKGRAM_DL_WORKERS_USER"),
         int(os.environ.get("VEKGRAM_DL_RATE_USER", 8)),
         int(os.environ.get("VEKGRAM_DL_BURST_USER", 8)),
     )
@@ -536,9 +643,11 @@ class Client(Methods):
             terminal environments.
 
         max_concurrent_transmissions (``int``, *optional*):
-            Set the maximum amount of concurrent transmissions (uploads & downloads).
-            A value that is too high may result in network related issues.
-            Defaults to 1.
+            Fallback limit for concurrent uploads and, separately, downloads
+            shared by clients on the same event loop. Environment variables
+            ``VEKGRAM_MAX_CONCURRENT_UPLOADS`` and
+            ``VEKGRAM_MAX_CONCURRENT_DOWNLOADS`` override the two directions.
+            Defaults to 16.
 
         max_message_cache_size (``int``, *optional*):
             Set the maximum size of the message cache.
@@ -789,6 +898,11 @@ class Client(Methods):
         self.connection_factory = connection_factory
         self.protocol_factory = protocol_factory
 
+        if isinstance(loop, asyncio.AbstractEventLoop):
+            self.loop = loop
+        else:
+            self.loop = None
+
         from pyrogram.methods.rate_limiter import RateLimiter
         self.rate_limiter = RateLimiter(rate_limits) if rate_limits is not None else None
         self.auto_no_updates = auto_no_updates
@@ -847,8 +961,13 @@ class Client(Methods):
         self.max_concurrent_uploads = int(
             os.environ.get("VEKGRAM_MAX_CONCURRENT_UPLOADS", max_concurrent_transmissions)
         )
-        self.save_file_semaphore = PrioritySemaphore(self.max_concurrent_uploads)
-        self.get_file_semaphore = PrioritySemaphore(self.max_concurrent_downloads)
+        self.save_file_semaphore = transfer_priority_budget(
+            self.loop, self.max_concurrent_uploads, "uploads"
+        )
+        self.get_file_semaphore = transfer_priority_budget(
+            self.loop, self.max_concurrent_downloads, "downloads"
+        )
+        self.transfer_metrics = TransferMetrics()
 
         self._session_creation_gate = asyncio.Semaphore(4)
 
@@ -879,11 +998,6 @@ class Client(Methods):
 
         self.media_pool_reaper_task = None
         self.media_pool_reaper_event = asyncio.Event()
-
-        if isinstance(loop, asyncio.AbstractEventLoop):
-            self.loop = loop
-        else:
-            self.loop = None
 
         self.__config: "raw.types.Config" = None
 
@@ -1811,6 +1925,9 @@ class Client(Methods):
                 if in_memory:
                     file.write(chunk)
         except BaseException as e:
+            if not isinstance(e, (pyrogram.StopTransmission, asyncio.CancelledError)):
+                self.transfer_metrics.add("errors")
+
             if record_fd is not None:
                 os.close(record_fd)
                 record_fd = None
@@ -1862,7 +1979,11 @@ class Client(Methods):
     ) -> AsyncGenerator[bytes, None]:
         sem = self.get_file_semaphore
         # a plain asyncio.Semaphore injected in place of ours takes no priority
+        queue_started = time.monotonic()
         async with (sem.acquire(priority) if isinstance(sem, PrioritySemaphore) else sem):
+            self.transfer_metrics.add(
+                "download_queue_wait_seconds", time.monotonic() - queue_started
+            )
             file_type = file_id.file_type
 
             if file_type == FileType.CHAT_PHOTO:
@@ -1981,18 +2102,16 @@ class Client(Methods):
                 _pending_writes = set()
                 _done_count = 0
                 _total_chunks = 0
-                _getfile_rate = AdaptiveBucket(
-                    rate=dl_rate, ceiling=max(dl_rate, 150), burst=dl_burst
+                _getfile_rate = transfer_pacer(
+                    self, "download", dl_rate, max(dl_rate, 150), dl_burst
                 )
                 # bots and plain users are paced; premium users have the
                 # bandwidth and are left unpaced - wzgram's exact rule
                 _paced = _is_bot or not _is_premium
-                _dl_flood_until = 0.0
-                _dl_flood_gate = asyncio.Lock()
-                _dl_flood_warned = False
+                _dl_flood_gate = transfer_flood_gate(self, "download")
 
                 async def _worker(session):
-                    nonlocal _done_count, _dl_flood_until, _dl_flood_warned
+                    nonlocal _done_count
                     # a chunk bound for disk stays resident until its offloaded
                     # pwrite completes, so write-mode draws the tighter budget
                     slots = disk_slots if _write_mode else buffer_slots
@@ -2006,7 +2125,7 @@ class Client(Methods):
                             return
 
                         try:
-                            slept = 0.0
+                            flood_retries = 0
 
                             while True:
                                 if _paced:
@@ -2026,34 +2145,27 @@ class Client(Methods):
                                 except (FloodWait, FloodPremiumWait) as e:
                                     amount = e.value
 
-                                    if amount > 30 or slept + amount > 30 * Session.MAX_RETRIES:
+                                    if flood_retries >= Session.MAX_RETRIES:
                                         raise
 
-                                    slept += amount
+                                    flood_retries += 1
+                                    self.transfer_metrics.add("flood_waits")
+                                    self.transfer_metrics.add("flood_wait_seconds", amount)
+                                    self.transfer_metrics.add("retries")
                                     _getfile_rate.on_flood()
-                                    # the pacer's on_flood already cut the rate, and
-                                    # every worker re-acquires the pacer before its
-                                    # retry, so the re-fire is paced, not a herd.
-                                    # The gate here only keeps the log to one warning
-                                    # per flood episode. wzgram sleeps exactly `amount`.
-                                    async with _dl_flood_gate:
-                                        _now = time.monotonic()
-                                        if _dl_flood_until <= _now:
-                                            _dl_flood_warned = False
-                                        _dl_flood_until = max(_dl_flood_until, _now + amount)
-                                        warn = not _dl_flood_warned
-                                        _dl_flood_warned = True
+                                    warn = await _dl_flood_gate.arm(amount)
                                     (log.warning if warn else log.debug)(
                                         '[%s] Waiting for %s seconds before continuing (required by "upload.GetFile")',
                                         self.name, amount,
                                     )
-                                    await asyncio.sleep(amount)
+                                    await _dl_flood_gate.wait(amount)
                         except BaseException:
                             slots.release()
                             raise
 
                         _getfile_rate.on_success()
                         chunk_data = r.bytes
+                        self.transfer_metrics.add("download_bytes", len(chunk_data))
                         r = None
 
                         if _write_mode:
@@ -2161,21 +2273,45 @@ class Client(Methods):
                             bytes=b"",
                         )
                     else:
-                        r = await session.invoke(
-                            raw.functions.upload.GetFile(
-                                location=location,
-                                offset=offset_bytes,
-                                limit=chunk_size
-                            ),
-                            timeout=Session.MEDIA_WAIT_TIMEOUT,
-                            sleep_threshold=30
-                        )
+                        first_flood_retries = 0
+                        while True:
+                            if _paced:
+                                await _getfile_rate.acquire()
+
+                            try:
+                                r = await session.invoke(
+                                    raw.functions.upload.GetFile(
+                                        location=location,
+                                        offset=offset_bytes,
+                                        limit=chunk_size
+                                    ),
+                                    timeout=Session.MEDIA_WAIT_TIMEOUT,
+                                    sleep_threshold=0
+                                )
+                                _getfile_rate.on_success()
+                                break
+                            except (FloodWait, FloodPremiumWait) as e:
+                                if first_flood_retries >= Session.MAX_RETRIES:
+                                    raise
+                                first_flood_retries += 1
+                                self.transfer_metrics.add("flood_waits")
+                                self.transfer_metrics.add("flood_wait_seconds", e.value)
+                                self.transfer_metrics.add("retries")
+                                _getfile_rate.on_flood()
+                                amount = e.value
+                                warn = await _dl_flood_gate.arm(amount)
+                                (log.warning if warn else log.debug)(
+                                    '[%s] Waiting for %s seconds before continuing (required by "upload.GetFile")',
+                                    self.name, amount,
+                                )
+                                await _dl_flood_gate.wait(amount)
                 except BaseException:
                     await _drop_prefetch()
                     raise
 
                 if isinstance(r, raw.types.upload.File):
                     first_chunk = r.bytes
+                    self.transfer_metrics.add("download_bytes", len(first_chunk))
                     r = None
 
                     try:
@@ -2288,6 +2424,8 @@ class Client(Methods):
                         for t in tasks:
                             if not t.done():
                                 t.cancel()
+                        if tasks:
+                            await asyncio.gather(*tasks, return_exceptions=True)
                         if _pending_writes:
                             # let writes already in the executor finish (and
                             # record) before the file/sidecar are closed
@@ -2301,12 +2439,10 @@ class Client(Methods):
                     # flat at the tier's base rate, like wzgram's plain CDN token
                     # bucket: the CDN path never ramps above the start rate (no
                     # climb-into-flood), it only backs off x0.85 on floods
-                    _cdn_rate = AdaptiveBucket(
-                        rate=dl_rate, ceiling=dl_rate, burst=dl_burst
+                    _cdn_rate = transfer_pacer(
+                        self, "cdn-download", dl_rate, dl_rate, dl_burst
                     )
-                    _cdn_flood_until = 0.0
-                    _cdn_flood_gate = asyncio.Lock()
-                    _cdn_flood_warned = False
+                    _cdn_flood_gate = transfer_flood_gate(self, "cdn-download")
                     _report_tasks = set()
                     _stop_requested = False
                     _cdn_hashes = {h.offset: h for h in r.file_hashes}
@@ -2418,7 +2554,7 @@ class Client(Methods):
                                     cdn_work.put_nowait(at)
 
                             async def _cdn_worker(sess):
-                                nonlocal _cdn_done, _cdn_flood_until, _cdn_flood_warned
+                                nonlocal _cdn_done
                                 slots = disk_slots if _write_mode else buffer_slots
 
                                 while True:
@@ -2431,7 +2567,7 @@ class Client(Methods):
                                         return
 
                                     try:
-                                        slept = 0.0
+                                        flood_retries = 0
 
                                         while True:
                                             await _reupload_done.wait()
@@ -2450,26 +2586,22 @@ class Client(Methods):
                                             except (FloodWait, FloodPremiumWait) as e:
                                                 amount = e.value
 
-                                                if amount > 30 or slept + amount > 30 * Session.MAX_RETRIES:
+                                                if flood_retries >= Session.MAX_RETRIES:
                                                     raise
 
-                                                slept += amount
+                                                flood_retries += 1
+                                                self.transfer_metrics.add("flood_waits")
+                                                self.transfer_metrics.add(
+                                                    "flood_wait_seconds", amount
+                                                )
+                                                self.transfer_metrics.add("retries")
                                                 _cdn_rate.on_flood()
-                                                # the pacer paces the re-fire; the gate
-                                                # only keeps the log to one warning per
-                                                # flood episode. wzgram sleeps exactly `amount`.
-                                                async with _cdn_flood_gate:
-                                                    _now = time.monotonic()
-                                                    if _cdn_flood_until <= _now:
-                                                        _cdn_flood_warned = False
-                                                    _cdn_flood_until = max(_cdn_flood_until, _now + amount)
-                                                    warn = not _cdn_flood_warned
-                                                    _cdn_flood_warned = True
+                                                warn = await _cdn_flood_gate.arm(amount)
                                                 (log.warning if warn else log.debug)(
                                                     '[%s] Waiting for %s seconds before continuing (required by "upload.GetCdnFile")',
                                                     self.name, amount,
                                                 )
-                                                await asyncio.sleep(amount)
+                                                await _cdn_flood_gate.wait(amount)
                                                 continue
 
                                             if isinstance(r2, raw.types.upload.CdnFileReuploadNeeded):
@@ -2518,6 +2650,9 @@ class Client(Methods):
                                                 )
 
                                         await self.loop.run_in_executor(self.crypto_executor, _check_all_hashes)
+                                        self.transfer_metrics.add(
+                                            "download_bytes", len(decrypted_chunk)
+                                        )
                                     except BaseException:
                                         slots.release()
                                         raise

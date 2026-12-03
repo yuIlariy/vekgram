@@ -75,6 +75,7 @@ class SendDocument:
         progress: Optional[Callable] = None,
         progress_args: tuple = (),
         ephemeral_message_parameters: Optional["types.EphemeralMessageParameters"] = None,
+        priority: int = 0,
         **kwargs
     ) -> Optional["types.Message"]:
         """Send generic files.
@@ -114,6 +115,10 @@ class SendDocument:
             file_name (``str``, *optional*):
                 File name of the document sent.
                 Defaults to file's path basename.
+
+            priority (``int``, *optional*):
+                Upload queue priority. Higher values are admitted before queued
+                lower-priority uploads when the shared upload budget is full.
 
             force_document (``bool``, *optional*):
                 Pass True to force sending files as document. Useful for video files that need to be sent as
@@ -272,8 +277,13 @@ class SendDocument:
             if isinstance(document, str):
                 if os.path.isfile(document):
                     thumb, file = await asyncio.gather(
-                        self.save_file(thumb),
-                        self.save_file(document, progress=progress, progress_args=progress_args),
+                        self.save_file(thumb, priority=priority),
+                        self.save_file(
+                            document,
+                            progress=progress,
+                            progress_args=progress_args,
+                            priority=priority,
+                        ),
                     )
                     media = raw.types.InputMediaUploadedDocument(
                         mime_type=self.guess_mime_type(document) or "application/zip",
@@ -292,8 +302,13 @@ class SendDocument:
                     media = utils.get_input_media_from_file_id(document, FileType.DOCUMENT)
             else:
                 thumb, file = await asyncio.gather(
-                    self.save_file(thumb),
-                    self.save_file(document, progress=progress, progress_args=progress_args),
+                    self.save_file(thumb, priority=priority),
+                    self.save_file(
+                        document,
+                        progress=progress,
+                        progress_args=progress_args,
+                        priority=priority,
+                    ),
                 )
                 media = raw.types.InputMediaUploadedDocument(
                     mime_type=self.guess_mime_type(
@@ -345,7 +360,12 @@ class SendDocument:
                         business_connection_id=business_connection_id
                     )
                 except FilePartMissing as e:
-                    await self.save_file(document, file_id=file.id, file_part=e.value)
+                    await self.save_file(
+                        document,
+                        file_id=file.id,
+                        file_part=e.value,
+                        priority=priority,
+                    )
                 else:
                     for i in r.updates:
                         if isinstance(i, (raw.types.UpdateNewMessage,

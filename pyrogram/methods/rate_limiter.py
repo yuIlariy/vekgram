@@ -18,6 +18,7 @@
 
 import asyncio
 import os
+import random
 import time
 from typing import Dict, Optional
 
@@ -125,6 +126,42 @@ class AdaptiveBucket(TokenBucket):
             self._last_down = now
             self._last_up = now
             self.rate = max(self.rate * self._backoff, self._floor)
+
+
+class FloodWaitGate:
+    """Share the latest server flood deadline and stagger retries after it."""
+
+    def __init__(self, clock=None, sleep=None):
+        self._until = 0.0
+        self._lock = asyncio.Lock()
+        self._warned = False
+        self._clock = clock or time.monotonic
+        self._sleep = sleep or asyncio.sleep
+
+    async def arm(self, amount: float) -> bool:
+        async with self._lock:
+            now = self._clock()
+            if self._until <= now:
+                self._warned = False
+            self._until = max(self._until, now + max(0.0, amount))
+            warn = not self._warned
+            self._warned = True
+            return warn
+
+    async def wait(self, amount: float) -> None:
+        while True:
+            async with self._lock:
+                remaining = self._until - self._clock()
+
+            if remaining > 0:
+                await self._sleep(remaining)
+                continue
+
+            await self._sleep(random.uniform(0.0, min(1.0, amount * 0.2 + 0.1)))
+
+            async with self._lock:
+                if self._until <= self._clock():
+                    return
 
 
 class RateLimiter:

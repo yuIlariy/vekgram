@@ -1,9 +1,11 @@
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
 
 import pyrogram.methods.advanced.save_file as save_file_mod
+import pyrogram.client as client_mod
 import pyrogram.session.session as session_mod
 from pyrogram import raw
 from pyrogram.errors import FilePartTooBig, FloodWait, ServiceUnavailable
@@ -23,13 +25,34 @@ class Asyncio:
         await asyncio.sleep(0)
 
 
-async def upload(tmp_path, monkeypatch, fail, size=4 * CHUNK):
+class InstantFloodWaitGate:
+    def __init__(self, slept):
+        self.slept = slept
+        self.until = 0.0
+        self.warned = False
+
+    async def arm(self, amount):
+        now = time.monotonic()
+        if self.until <= now:
+            self.warned = False
+        self.until = max(self.until, now + amount)
+        warn = not self.warned
+        self.warned = True
+        return warn
+
+    async def wait(self, amount):
+        self.slept.append(amount)
+        await asyncio.sleep(0)
+
+
+async def upload(tmp_path, monkeypatch, fail, size=4 * CHUNK, with_metrics=False):
     path = tmp_path / "up.bin"
     path.write_bytes(b"\x01" * size)
 
     slept = []
     monkeypatch.setattr(save_file_mod, "asyncio", Asyncio(slept))
     monkeypatch.setattr(session_mod, "asyncio", Asyncio([]))
+    monkeypatch.setattr(client_mod, "FloodWaitGate", lambda: InstantFloodWaitGate(slept))
 
     dc = FakeDC(size, step=0)
     client = make_client(dc, "upretry", sessions=2)
@@ -52,7 +75,8 @@ async def upload(tmp_path, monkeypatch, fail, size=4 * CHUNK):
         session.send = send
 
     result = await asyncio.wait_for(client.save_file(str(path)), timeout=30)
-    return result, attempts, slept
+    metrics = client.transfer_metrics.snapshot()
+    return (result, attempts, slept, metrics) if with_metrics else (result, attempts, slept)
 
 
 async def test_a_part_the_server_refuses_fails_the_upload_at_once(tmp_path, monkeypatch):
@@ -84,9 +108,10 @@ async def test_a_part_the_server_did_not_accept_is_sent_again(tmp_path, monkeypa
 
 
 async def test_a_flood_wait_sleeps_what_the_server_asked(tmp_path, monkeypatch):
-    result, _, slept = await upload(
+    result, _, slept, metrics = await upload(
         tmp_path, monkeypatch,
         lambda n: FloodWait(value=42, rpc_name="upload.SaveFilePart") if n == 1 else None,
+        with_metrics=True,
     )
 
     assert result is not None
@@ -94,6 +119,20 @@ async def test_a_flood_wait_sleeps_what_the_server_asked(tmp_path, monkeypatch):
         f"slept {slept}; the shared flood gate arms the retry at the server-asked "
         "42 seconds (minus clock epsilon), plus at most 1s of jitter"
     )
+    assert metrics["flood_waits"] == 1
+    assert metrics["flood_wait_seconds"] == 42
+    assert metrics["upload_bytes"] == 4 * CHUNK
+    assert metrics["retries"] == 1
+    assert metrics["errors"] == 0
+
+
+async def test_a_long_upload_flood_wait_is_not_shortened(tmp_path, monkeypatch):
+    _, _, slept = await upload(
+        tmp_path, monkeypatch,
+        lambda n: FloodWait(value=420, rpc_name="upload.SaveFilePart") if n == 1 else None,
+    )
+
+    assert 420 in slept
 
 
 async def test_a_503_storm_is_still_ridden_out(tmp_path, monkeypatch):
@@ -167,7 +206,6 @@ def test_stall_timeout_defaults_to_900_and_is_env_tunable(monkeypatch):
     monkeypatch.delenv("VEKGRAM_UPLOAD_STALL_TIMEOUT", raising=False)
     importlib.reload(save_file_mod)
     assert save_file_mod.STALL_TIMEOUT == 900
-
     monkeypatch.setenv("VEKGRAM_UPLOAD_STALL_TIMEOUT", "42")
     importlib.reload(save_file_mod)
     assert save_file_mod.STALL_TIMEOUT == 42
@@ -175,3 +213,15 @@ def test_stall_timeout_defaults_to_900_and_is_env_tunable(monkeypatch):
     monkeypatch.delenv("VEKGRAM_UPLOAD_STALL_TIMEOUT")
     importlib.reload(save_file_mod)
     assert save_file_mod.STALL_TIMEOUT == 900
+
+
+def test_upload_workers_are_capped_by_the_media_connection_limit(monkeypatch):
+    import importlib
+    from pyrogram.session.session import Session
+
+    monkeypatch.setenv("VEKGRAM_UPLOAD_WORKERS_PER_SESSION", "99")
+    importlib.reload(save_file_mod)
+    assert save_file_mod.UPLOAD_WORKERS_PER_SESSION == Session.MAX_INFLIGHT_MEDIA
+
+    monkeypatch.delenv("VEKGRAM_UPLOAD_WORKERS_PER_SESSION")
+    importlib.reload(save_file_mod)
