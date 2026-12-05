@@ -79,8 +79,11 @@ Budgets are process-wide
 
 Transfer-slot, read-ahead, and disk-write budgets are shared by clients on the same event
 loop. Account request pacers and flood-wait gates are shared by clients for the same Telegram
-account on that loop. Configure concurrency environment variables before creating the first
-client on the loop; that first client establishes the shared slot limits.
+account on that loop. Transient server-error retries are also coordinated across sessions for
+the same account and datacenter, so a temporary 5xx does not trigger an independent retry
+storm on every pooled media connection. A 5xx is retried as a request failure; it does not mark
+the datacenter unavailable. Configure concurrency environment variables before creating the
+first client on the loop; that first client establishes the shared slot limits.
 
 ``VEKGRAM_MAX_READ_AHEAD`` (64) is the single ceiling on how much memory streaming may hold,
 whatever the client count. Disk downloads draw on their own separate budget of the same size,
