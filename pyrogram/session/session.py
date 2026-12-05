@@ -305,6 +305,27 @@ class Session:
                         attempt, backoff, str(e) or type(e).__name__
                     )
                     await asyncio.sleep(backoff + flood_wait_jitter(backoff))
+                except BadMsgNotification as e:
+                    # a non-resendable bad-msg notification (bad container, message
+                    # too old, ...) is a protocol-level failure: stop, do not
+                    # restart-loop on it. A resendable one (wrong msg_id/msg_seqno)
+                    # is handled like a lost connection: sync the clock, restart.
+                    if e.code not in BadMsgNotification.RESENDABLE_CODES:
+                        self._start_exc = e
+                        await self._stop()
+                        raise e
+                    await self._stop()
+
+                    if self._closed:
+                        return
+
+                    if max_attempts is not None and attempt >= max_attempts:
+                        self._start_exc = e
+                        raise
+
+                    backoff = min(2 ** (attempt - 1), 30)
+                    log.info("Restarting session due to - %s - %s", e.__class__.__name__, e)
+                    await asyncio.sleep(backoff + flood_wait_jitter(backoff))
                 except RPCError as e:
                     self._start_exc = e
                     await self._stop()
@@ -488,7 +509,13 @@ class Session:
             if isinstance(msg.body, raw.types.BadServerSalt):
                 self.salt = msg.body.new_server_salt
 
-            rejected = is_bad_notification and msg.body.error_code in (16, 17)
+            # clock codes (msg_id too low/high): the client clock is off, so sync
+            # it from the notification's msg_id and let the resend pick a fresh
+            # identity (kurigram #577 / tdlib SessionConnection.cpp)
+            rejected = (
+                isinstance(msg.body, raw.types.BadMsgNotification)
+                and msg.body.error_code in BadMsgNotification.CLOCK_CODES
+            )
 
             # one lock section per message instead of two: the ack bookkeeping
             # rides along with the replay-window bookkeeping
@@ -831,7 +858,10 @@ class Session:
                 RPCError.raise_it(result, type(data))
 
             if isinstance(result, raw.types.BadMsgNotification):
-                if retry > 1:
+                # only wrong msg_id/msg_seqno (16/17/32/33) are safe to resend under
+                # a new identity; the other codes are not - resending them just
+                # collects another notification (kurigram #577, tdlib SessionConnection)
+                if retry > 1 or result.error_code not in BadMsgNotification.RESENDABLE_CODES:
                     raise BadMsgNotification(result.error_code)
                 return await self.send(data, wait_response, timeout, retry + 1)
 
