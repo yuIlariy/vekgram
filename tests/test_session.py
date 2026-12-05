@@ -615,6 +615,43 @@ async def test_any_5xx_is_retried_not_only_500_and_503():
     assert session._backoff_until > 0, "the backoff gate was never armed"
 
 
+async def test_media_sessions_share_transient_server_error_backoff():
+    class SharedGate:
+        def __init__(self):
+            self.armed = []
+            self.waited = []
+
+        async def arm(self, amount):
+            self.armed.append(amount)
+            return len(self.armed) == 1
+
+        async def wait(self, amount):
+            self.waited.append(amount)
+
+    gate = SharedGate()
+
+    class ClientWithGate:
+        name = "fake"
+
+        def _transfer_server_error_gate(self, dc_id):
+            assert dc_id == 4
+            return gate
+
+    sessions = [ErrorSession(BadGateway("timeout"), fail_times=1) for _ in range(2)]
+    for session in sessions:
+        session.client = ClientWithGate()
+        session.dc_id = 4
+
+    results = await asyncio.gather(*(
+        Session._invoke(session, FakeQuery(), 3, 1, 1)
+        for session in sessions
+    ))
+
+    assert results == ["answer", "answer"]
+    assert gate.armed == [1, 1]
+    assert gate.waited == [1, 1]
+
+
 async def test_a_4xx_rpc_error_is_never_retried():
     session = ErrorSession(BadRequest("nope"), fail_times=99)
 

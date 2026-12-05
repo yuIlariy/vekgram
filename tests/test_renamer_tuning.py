@@ -134,6 +134,16 @@ async def test_transfer_pacers_and_flood_gates_are_shared_per_account():
         client_mod.transfer_pacer(other, "upload", 32, 300, 16)
     )
 
+    assert client_mod.transfer_server_error_gate(first, 4) is (
+        client_mod.transfer_server_error_gate(second, 4)
+    )
+    assert client_mod.transfer_server_error_gate(first, 4) is not (
+        client_mod.transfer_server_error_gate(first, 2)
+    )
+    assert client_mod.transfer_server_error_gate(first, 4) is not (
+        client_mod.transfer_server_error_gate(other, 4)
+    )
+
 
 async def test_flood_wait_gate_honors_latest_deadline_and_adds_jitter():
     class Clock:

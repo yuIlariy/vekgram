@@ -129,7 +129,12 @@ _transfer_resources: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 def _resources_for_loop(loop: asyncio.AbstractEventLoop) -> dict:
     resources = _transfer_resources.get(loop)
     if resources is None:
-        resources = {"semaphores": {}, "pacers": {}, "flood_gates": {}}
+        resources = {
+            "semaphores": {},
+            "pacers": {},
+            "flood_gates": {},
+            "server_error_gates": {},
+        }
         _transfer_resources[loop] = resources
     return resources
 
@@ -230,6 +235,23 @@ def transfer_flood_gate(client: "Client", name: str) -> FloodWaitGate:
 
     gates = _resources_for_loop(client.loop)["flood_gates"]
     key = (name, account_id)
+    gate = gates.get(key)
+
+    if gate is None:
+        gate = FloodWaitGate()
+        gates[key] = gate
+
+    return gate
+
+
+def transfer_server_error_gate(client: "Client", dc_id: int) -> FloodWaitGate:
+    """Share transient server-error backoff across sessions for one account/DC."""
+    account_id = getattr(getattr(client, "me", None), "id", None)
+    if account_id is None:
+        account_id = ("client", getattr(client, "name", id(client)))
+
+    gates = _resources_for_loop(client.loop)["server_error_gates"]
+    key = (account_id, dc_id)
     gate = gates.get(key)
 
     if gate is None:
@@ -3017,6 +3039,9 @@ class Client(Methods):
                 sessions[dc_id] = session
 
             return session
+
+    def _transfer_server_error_gate(self, dc_id: int) -> FloodWaitGate:
+        return transfer_server_error_gate(self, dc_id)
 
     async def _make_media_session(
         self,

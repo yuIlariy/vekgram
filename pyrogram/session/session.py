@@ -961,11 +961,9 @@ class Session:
                     isinstance(e, TimeoutError)
                     and time.monotonic() - self.last_packet_received < self.WAIT_TIMEOUT
                 ):
-                    # any 5xx (500/502/503/504...) means a DC that is already
-                    # overloaded: parallel in-flight requests must not re-fire
-                    # in lockstep on the same tick, so one gate arms the earliest
-                    # retry time for the whole session and each waiter adds its
-                    # own jitter on top.
+                    # A transient 5xx or recent request timeout is not enough to
+                    # declare a DC unavailable. Coordinate retries across sessions
+                    # for this account/DC to avoid amplifying a brief failure.
                     backoff = min(2 ** (attempt - 1), 30)
                 else:
                     await self.restart()
@@ -973,11 +971,21 @@ class Session:
 
                 # one warning per backoff episode, not per retrying waiter;
                 # when the retries run out the error itself propagates
-                async with self._backoff_gate:
-                    self._backoff_until = max(self._backoff_until, time.monotonic() + backoff)
-                    wait = self._backoff_until - time.monotonic()
-                    warn = not self._backoff_warned
-                    self._backoff_warned = True
+                get_shared_gate = getattr(
+                    self.client, "_transfer_server_error_gate", None
+                )
+                if get_shared_gate is not None:
+                    backoff_gate = get_shared_gate(self.dc_id)
+                    warn = await backoff_gate.arm(backoff)
+                else:
+                    backoff_gate = None
+                    async with self._backoff_gate:
+                        self._backoff_until = max(
+                            self._backoff_until, time.monotonic() + backoff
+                        )
+                        wait = self._backoff_until - time.monotonic()
+                        warn = not self._backoff_warned
+                        self._backoff_warned = True
 
                 (log.warning if warn else log.debug)(
                     '[%s] Retrying "%s" (attempt %s/%s) due to: %s',
@@ -986,6 +994,9 @@ class Session:
                     str(e) or repr(e)
                 )
 
-                await asyncio.sleep(wait + flood_wait_jitter(backoff))
+                if backoff_gate is not None:
+                    await backoff_gate.wait(backoff)
+                else:
+                    await asyncio.sleep(wait + flood_wait_jitter(backoff))
 
         raise TimeoutError("Exceeded maximum number of retries")
