@@ -781,14 +781,17 @@ def test_download_tier_defaults_and_env_override(monkeypatch):
     # high ceiling and holds at the server's limit (sim: 16 rps base / burst 8 /
     # ceiling 150 holds 21.9-35.9 MiB/s with 0-6 floods against 24/40/64 rps
     # servers - wzgram's sustained 19.4+ MB/s on bots)
-    workers = Session.MAX_INFLIGHT_MEDIA
-    assert _download_tier_params(True, False) == (6, workers, 16, 8)
-    assert _download_tier_params(False, True) == (6, workers, 150, 35)
-    assert _download_tier_params(False, False) == (6, workers, 8, 8)
+    # wzgram's exact pool/worker counts too: 5x3 for bots keeps 15 GetFile in
+    # flight, the level wzgram sustains 19.4+ MB/s with - more workers only
+    # fire a bigger herd the server answers with FLOOD_WAIT
+    assert _download_tier_params(True, False) == (5, 3, 16, 8)
+    assert _download_tier_params(False, True) == (6, 4, 150, 35)
+    assert _download_tier_params(False, False) == (5, 3, 8, 8)
 
     for is_bot, is_premium in ((True, False), (False, True), (False, False)):
         pool, workers, rate, burst = _download_tier_params(is_bot, is_premium)
         assert rate >= 8, f"base rate {rate} starts too low to climb from"
+        assert 1 <= workers <= Session.MAX_INFLIGHT_MEDIA
         if not is_premium:
             assert burst <= 8, f"burst {burst} is a starting herd; keep it <= 8"
 
@@ -1692,3 +1695,12 @@ def test_transfer_pacers_match_the_wzgram_shape():
     assert 'self, "upload", rate_limit, max(rate_limit, 300), PACER_BURST' in save_src
     assert "_paced = _is_bot or not _is_premium" in client_src
     assert "_paced = is_bot or not is_premium" in save_src
+
+    # transfer floods sleep the plain server-asked amount (wzgram); the gate is
+    # warn-once only. A shared-deadline-plus-jitter wait on the transfer path
+    # only adds delay on top of the full FLOOD_WAIT and was measured slower.
+    assert "_dl_flood_gate.wait(" not in client_src
+    assert "_cdn_flood_gate.wait(" not in client_src
+    assert "_flood_gate.wait(" not in save_src
+    assert client_src.count("await asyncio.sleep(amount)") == 3  # worker + first chunk + CDN
+    assert "await asyncio.sleep(delay)" in save_src  # upload part retry

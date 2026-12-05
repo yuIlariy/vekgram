@@ -93,7 +93,8 @@ executor instead of the event-loop thread, so the loop never blocks on a slow di
 thread pool is shared the same way, through ``VEKGRAM_HANDLER_WORKERS``.
 
 Measured with fifteen clients each streaming 60 MiB: 419.5 MiB above baseline before,
-62.9 MiB after. Thirty parallel downloads to disk peak under 48 MiB.
+62.9 MiB after. Thirty parallel downloads to disk peak within the 64-chunk disk-write
+budget plus in-flight slack.
 
 On a small host, tune ``VEKGRAM_MAX_READ_AHEAD`` down rather than the per-connection caps.
 
@@ -101,11 +102,11 @@ Per-connection caps
 -------------------
 
 ``VEKGRAM_MAX_INFLIGHT_MEDIA`` (6) caps concurrent requests on one media connection. This is
-the fix for transfers timing out past three or four in parallel: each transfer opens about
-twelve workers, but the media session pool hands out the same three sessions to everybody, so
-in-flight requests scale with transfer count while the deadline does not. Past a threshold
-every request breaches it *at once*, and each retry puts another 1 MiB part back on the same
-saturated link.
+the fix for transfers timing out past three or four in parallel: a bot-tier transfer opens
+5 sessions × 3 workers = 15 workers, but the media session pool hands out the same five
+sessions to everybody, so in-flight requests scale with transfer count while the deadline does
+not. Past a threshold every request breaches it *at once*, and each retry puts another 1 MiB
+part back on the same saturated link.
 
 Measured on a 3 MB/s link with 60 MiB files: four parallel transfers gave 93 timeouts and
 118 s before, 0 timeouts and 75 s after. It costs no throughput — a saturated link carries the
@@ -143,13 +144,15 @@ for ``SaveFilePart`` *and* ``SaveBigFilePart`` alike (the 1 MiB figure in the Te
 *download* limit per ``upload.GetFile``, not an upload part size). Files over 10 MiB still switch
 to ``SaveBigFilePart`` as the server requires, just with 512 KiB parts.
 
-A ``FLOOD_WAIT`` on a transfer arms an account-wide deadline for that method. Every flooded
-worker waits for the latest deadline and adds up to 1 s of jitter, so simultaneous retries
-are staggered and longer waits cannot be shortened by an earlier waiter. Transfer retries
-honor the server's full wait value and stop after a bounded number of attempts. The session
-has its own gate for ordinary RPC calls and connection resets. Any 5xx
-(500/502/503/504…) is retried through the session gate; only non-5xx RPC errors surface
-immediately. The transfer pacers are shared per account and adaptive with gentle convergence
+A ``FLOOD_WAIT`` on a transfer makes each flooded worker sleep **exactly the server-asked
+amount** (capped at 300 s for uploads, refused above 30 s per attempt for downloads) — the
+wzgram behavior. The pacer's ``on_flood`` cut plus the per-worker pacer re-acquire already pace
+the re-fire, so a shared deadline with jitter would only add delay on top of the full wait; the
+account-wide gate is kept only to log **one** warning per flood episode instead of one per
+worker. Transfer retries honor the server's full wait value and stop after a bounded number of
+attempts. The session has its own gate for ordinary RPC calls and connection resets, and
+transient 5xx (500/502/503/504…) retries are coordinated across an account's sessions; only
+non-5xx RPC errors surface immediately. The transfer pacers are shared per account and adaptive with gentle convergence
 (the wzgram shape): on a ``FLOOD_WAIT`` the rate is
 cut ×``VEKGRAM_FLOOD_BACKOFF`` (default 0.85) **at most once per second**, so a herd of floods
 inside one second applies a single gentle cut and the rate settles just under the server's
@@ -159,14 +162,13 @@ after 2 s without floods for downloads, +1/s for uploads) toward a high ceiling,
 direct download pacer.
 
 Download tiers (``VEKGRAM_DL_POOL_*``, ``VEKGRAM_DL_WORKERS_*``, ``VEKGRAM_DL_RATE_*``,
-``VEKGRAM_DL_BURST_*``) retain wzgram's rate tiers: 6 sessions / up to 6 workers per session /
-**16 rps** / burst 8 for bots, 6 / up to 6 / 150 / 35 for premium users and 6 / up to 6 /
-**8 rps** / 8 for plain users. Worker counts are capped at
-``VEKGRAM_MAX_INFLIGHT_MEDIA`` (6). ``VEKGRAM_DL_WORKERS_PER_SESSION`` sets a common default;
-the account-tier worker variables override it. Upload tiers (``VEKGRAM_UPLOAD_RATE_*``,
-``VEKGRAM_UPLOAD_POOL_*``) default
+``VEKGRAM_DL_BURST_*``) are **wzgram's exact values**: 5 sessions / 3 workers per session /
+**16 rps** / burst 8 for bots, 6 / 4 / 150 / 35 for premium users and 5 / 3 / **8 rps** / 8 for
+plain users. Worker counts are capped at ``VEKGRAM_MAX_INFLIGHT_MEDIA`` (6) no matter the
+override. Upload tiers (``VEKGRAM_UPLOAD_RATE_*``, ``VEKGRAM_UPLOAD_POOL_*``) default
 to **32 rps** / 8 sessions for bots, 300 / 14 for premium and 32 / 12 for users, with the
-upload pacer burst at 16. Since a download chunk is 1 MiB and an upload part is 512 KiB, the
+upload pacer burst at 16 and 2 workers per pooled session (``VEKGRAM_UPLOAD_WORKERS_PER_SESSION``,
+wzgram's value). Since a download chunk is 1 MiB and an upload part is 512 KiB, the
 bot defaults *start* a single transfer at ~16 MiB/s down and ~16 MiB/s up. Only bots and
 plain users are paced — premium users run unpaced, exactly like wzgram.
 
@@ -182,12 +184,11 @@ stays flat at the base rate, like wzgram's plain CDN bucket — no climb-into-fl
 CDN. The gated ×0.85 backoff then keeps the rate just under the flood limit, and raising the
 rates stays safe because the climb and the backoff self-regulate.
 
-The worker count is the number of asyncio tasks, not OS threads. More workers can improve
-throughput on high-latency links by keeping the request window full, but do not raise Telegram's
-rate ceiling. A fixed-latency sweep in the test harness showed 6 sessions × 6 workers reduced
-a 192 MiB, 200 ms RTT download from 1.62 s to 1.21 s versus 6 × 4; for a 48 MiB, 100 ms RTT
-file, 6 × 4 was marginally faster than 6 × 6. Benchmark your own RTT and account tier before
-raising the caps further.
+The worker count is the number of asyncio tasks, not OS threads. wzgram's 5×3 (bots) keeps 15
+concurrent GetFile requests in flight, which is what sustains 19.4+ MB/s on bots without
+herd-flooding the server: more workers do not raise Telegram's rate ceiling, they only fire a
+bigger synchronized herd at transfer start, which the server answers with FLOOD_WAIT. Raise the
+worker env vars only if your own benchmark (below) shows a win for your RTT and tier.
 
 Run the reproducible synthetic sweep with
 ``uv run python -m tests.benchmarks.bench_transfer_workers``. It reports MiB/s, peak in-flight
@@ -260,12 +261,12 @@ Environment knobs
     * - ``VEKGRAM_MAX_CONCURRENT_UPLOADS``
       - 16
       - concurrent uploads (priority queue)
-    * - ``VEKGRAM_DL_WORKERS_PER_SESSION``
-      - 6
-      - default download workers per media session (capped by the in-flight limit)
+    * - ``VEKGRAM_DL_WORKERS_BOT`` / ``..._PREMIUM`` / ``..._USER``
+      - 3 / 4 / 3
+      - download workers per media session, wzgram's values (capped by the in-flight limit)
     * - ``VEKGRAM_UPLOAD_WORKERS_PER_SESSION``
-      - 6
-      - upload workers per media session (capped by the in-flight limit)
+      - 2
+      - upload workers per media session, wzgram's value (capped by the in-flight limit)
     * - ``VEKGRAM_UPDATE_QUEUE``
       - 1024
       - updates queued for handlers; drops counted in ``dropped_updates``

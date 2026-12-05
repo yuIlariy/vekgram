@@ -472,42 +472,37 @@ def _download_tier_params(is_bot: bool, is_premium: bool) -> tuple:
     """Per-account download tier: (pool sessions, workers per session, GetFile rate/s, burst).
 
     Each chunk is 1 MiB, so the rate in requests/s is also the ceiling in MiB/s.
-    These retain wzgram's rate tiers: the base rate starts small (16 rps for bots,
+    These are wzgram's exact tiers: the base rate starts small (16 rps for bots,
     so a transfer begins gently under the server's limit, not as a herd) and the
     pacer then climbs to its high ceiling and holds at the server's limit; on
     FLOOD_WAIT the rate is cut x0.85 at most once per second, so it converges
-    smoothly just under the limit instead of bursting and dropping. Worker
-    counts default to the per-connection in-flight cap, which benchmarked faster
-    on high-latency links without increasing the request-rate ceiling.
+    smoothly just under the limit instead of bursting and dropping. Pool and
+    worker counts are also wzgram's (5x3 for bots, 6x4 premium, 5x3 users), so
+    the number of concurrent GetFile requests matches what wzgram keeps in
+    flight; the worker count is still capped by the per-connection in-flight
+    limit no matter what the env override says.
     """
-    workers = max(
-        1,
-        min(
-            int(os.environ.get("VEKGRAM_DL_WORKERS_PER_SESSION", Session.MAX_INFLIGHT_MEDIA)),
-            Session.MAX_INFLIGHT_MEDIA,
-        ),
-    )
 
-    def tier_workers(name: str) -> int:
-        return max(1, min(int(os.environ.get(name, workers)), Session.MAX_INFLIGHT_MEDIA))
+    def tier_workers(name: str, default: int) -> int:
+        return max(1, min(int(os.environ.get(name, default)), Session.MAX_INFLIGHT_MEDIA))
 
     if is_bot:
         return (
-            int(os.environ.get("VEKGRAM_DL_POOL_BOT", 6)),
-            tier_workers("VEKGRAM_DL_WORKERS_BOT"),
+            int(os.environ.get("VEKGRAM_DL_POOL_BOT", 5)),
+            tier_workers("VEKGRAM_DL_WORKERS_BOT", 3),
             int(os.environ.get("VEKGRAM_DL_RATE_BOT", 16)),
             int(os.environ.get("VEKGRAM_DL_BURST_BOT", 8)),
         )
     if is_premium:
         return (
             int(os.environ.get("VEKGRAM_DL_POOL_PREMIUM", 6)),
-            tier_workers("VEKGRAM_DL_WORKERS_PREMIUM"),
+            tier_workers("VEKGRAM_DL_WORKERS_PREMIUM", 4),
             int(os.environ.get("VEKGRAM_DL_RATE_PREMIUM", 150)),
             int(os.environ.get("VEKGRAM_DL_BURST_PREMIUM", 35)),
         )
     return (
-        int(os.environ.get("VEKGRAM_DL_POOL_USER", 6)),
-        tier_workers("VEKGRAM_DL_WORKERS_USER"),
+        int(os.environ.get("VEKGRAM_DL_POOL_USER", 5)),
+        tier_workers("VEKGRAM_DL_WORKERS_USER", 3),
         int(os.environ.get("VEKGRAM_DL_RATE_USER", 8)),
         int(os.environ.get("VEKGRAM_DL_BURST_USER", 8)),
     )
@@ -2175,12 +2170,19 @@ class Client(Methods):
                                     self.transfer_metrics.add("flood_wait_seconds", amount)
                                     self.transfer_metrics.add("retries")
                                     _getfile_rate.on_flood()
+                                    # the pacer's on_flood already cut the rate and
+                                    # every worker re-acquires it before the retry,
+                                    # so the re-fire is paced, not a herd. The gate's
+                                    # arm() only keeps the log to one warning per
+                                    # episode. wzgram sleeps exactly the server-asked
+                                    # amount - a shared deadline plus jitter only
+                                    # adds delay on top of the full wait.
                                     warn = await _dl_flood_gate.arm(amount)
                                     (log.warning if warn else log.debug)(
                                         '[%s] Waiting for %s seconds before continuing (required by "upload.GetFile")',
                                         self.name, amount,
                                     )
-                                    await _dl_flood_gate.wait(amount)
+                                    await asyncio.sleep(amount)
                         except BaseException:
                             slots.release()
                             raise
@@ -2326,7 +2328,7 @@ class Client(Methods):
                                     '[%s] Waiting for %s seconds before continuing (required by "upload.GetFile")',
                                     self.name, amount,
                                 )
-                                await _dl_flood_gate.wait(amount)
+                                await asyncio.sleep(amount)
                 except BaseException:
                     await _drop_prefetch()
                     raise
@@ -2618,12 +2620,16 @@ class Client(Methods):
                                                 )
                                                 self.transfer_metrics.add("retries")
                                                 _cdn_rate.on_flood()
+                                                # arm() only keeps the log to one warning
+                                                # per episode; wzgram sleeps exactly the
+                                                # server-asked amount, and the pacer paces
+                                                # the re-fire
                                                 warn = await _cdn_flood_gate.arm(amount)
                                                 (log.warning if warn else log.debug)(
                                                     '[%s] Waiting for %s seconds before continuing (required by "upload.GetCdnFile")',
                                                     self.name, amount,
                                                 )
-                                                await _cdn_flood_gate.wait(amount)
+                                                await asyncio.sleep(amount)
                                                 continue
 
                                             if isinstance(r2, raw.types.upload.CdnFileReuploadNeeded):

@@ -116,8 +116,8 @@ async def test_a_flood_wait_sleeps_what_the_server_asked(tmp_path, monkeypatch):
 
     assert result is not None
     assert any(41 <= s < 43 for s in slept), (
-        f"slept {slept}; the shared flood gate arms the retry at the server-asked "
-        "42 seconds (minus clock epsilon), plus at most 1s of jitter"
+        f"slept {slept}; a flooded part must sleep exactly the server-asked 42 "
+        "seconds (wzgram sleeps the plain amount; the pacer paces the re-fire)"
     )
     assert metrics["flood_waits"] == 1
     assert metrics["flood_wait_seconds"] == 42
@@ -126,13 +126,17 @@ async def test_a_flood_wait_sleeps_what_the_server_asked(tmp_path, monkeypatch):
     assert metrics["errors"] == 0
 
 
-async def test_a_long_upload_flood_wait_is_not_shortened(tmp_path, monkeypatch):
+async def test_a_long_upload_flood_wait_is_capped_at_300_like_wzgram(tmp_path, monkeypatch):
+    # wzgram caps the upload flood sleep at 300s (min(e.value, 300)) and then
+    # retries - a 420s wait must not park a worker for the full 420s
     _, _, slept = await upload(
         tmp_path, monkeypatch,
         lambda n: FloodWait(value=420, rpc_name="upload.SaveFilePart") if n == 1 else None,
     )
 
-    assert 420 in slept
+    assert 300 in slept and 420 not in slept, (
+        f"slept {slept}; the flood sleep must be capped at 300s, wzgram's value"
+    )
 
 
 async def test_a_503_storm_is_still_ridden_out(tmp_path, monkeypatch):
@@ -174,10 +178,10 @@ async def test_parts_never_exceed_the_servers_512_kib_limit(tmp_path, monkeypatc
             ), "files up to 10 MiB must use SaveFilePart"
 
 
-async def test_simultaneous_floods_share_one_gate(tmp_path, monkeypatch, caplog):
-    # the first three part sends are all flooded at once; the upload-wide gate
-    # arms one deadline and each retry sleeps to it plus jitter, so no worker
-    # re-fires before the server-asked wait has elapsed
+async def test_simultaneous_floods_each_sleep_the_server_amount_once(tmp_path, monkeypatch, caplog):
+    # the first three part sends are all flooded at once; each flooded part
+    # sleeps exactly the server-asked 10s (wzgram's plain sleep - the pacer's
+    # on_flood cut paces the re-fire), and the gate logs one warning per episode
     import logging
 
     with caplog.at_level(logging.WARNING, logger="pyrogram.methods.advanced.save_file"):
@@ -188,10 +192,9 @@ async def test_simultaneous_floods_share_one_gate(tmp_path, monkeypatch, caplog)
 
     assert result is not None
     assert len(attempts) == 8 + 3, f"{len(attempts)} sends for 8 parts, 3 flooded"
-    assert len(slept) == 3, f"slept {slept}; one gated wait per flooded part"
+    assert len(slept) == 3, f"slept {slept}; one plain wait per flooded part"
     assert all(9 <= s <= 11 for s in slept), (
-        f"slept {slept}; each wait is the armed ~10s deadline (minus clock "
-        "epsilon) plus at most 1s of jitter"
+        f"slept {slept}; each wait is exactly the server-asked ~10s"
     )
     assert caplog.text.count("Retrying upload part") == 1, (
         f"3 flooded parts must produce one warning per episode, not three:\n{caplog.text}"
@@ -215,9 +218,14 @@ def test_stall_timeout_defaults_to_900_and_is_env_tunable(monkeypatch):
     assert save_file_mod.STALL_TIMEOUT == 900
 
 
-def test_upload_workers_are_capped_by_the_media_connection_limit(monkeypatch):
+def test_upload_workers_default_to_2_and_are_capped_by_the_media_connection_limit(monkeypatch):
     import importlib
     from pyrogram.session.session import Session
+
+    # 2 per session is wzgram's value: bot 8x2=16 upload parts in flight
+    monkeypatch.delenv("VEKGRAM_UPLOAD_WORKERS_PER_SESSION", raising=False)
+    importlib.reload(save_file_mod)
+    assert save_file_mod.UPLOAD_WORKERS_PER_SESSION == 2
 
     monkeypatch.setenv("VEKGRAM_UPLOAD_WORKERS_PER_SESSION", "99")
     importlib.reload(save_file_mod)

@@ -32,26 +32,6 @@ class Asyncio:
         await asyncio.sleep(0)
 
 
-class InstantFloodWaitGate:
-    def __init__(self, slept):
-        self.slept = slept
-        self.until = 0.0
-        self.warned = False
-
-    async def arm(self, amount):
-        now = time.monotonic()
-        if self.until <= now:
-            self.warned = False
-        self.until = max(self.until, now + amount)
-        warn = not self.warned
-        self.warned = True
-        return warn
-
-    async def wait(self, amount):
-        self.slept.append(amount)
-        await asyncio.sleep(0)
-
-
 # ---------------------------------------------------------------- priority
 
 
@@ -323,14 +303,14 @@ class FloodDC(FakeDC):
         return super()._answer(query)
 
 
-async def test_download_flood_waits_are_gated_and_staggered(monkeypatch, caplog):
+async def test_download_flood_waits_sleep_the_plain_server_amount(monkeypatch, caplog):
     import logging
 
     slept = []
-    # Record the transfer gate without making this test sleep for five seconds.
+    # record the sleeps without really waiting: wzgram sleeps exactly the
+    # server-asked amount on transfer floods; the gate only warns once
     monkeypatch.setattr(client_mod, "asyncio", Asyncio(slept))
     monkeypatch.setattr(session_mod, "asyncio", Asyncio(slept))
-    monkeypatch.setattr(client_mod, "FloodWaitGate", lambda: InstantFloodWaitGate(slept))
 
     dc = FloodDC(SIZE, floods=3, step=0)
     client = make_e2e_client(dc, sessions=4, premium=True)  # premium: no pacer sleeps
@@ -376,7 +356,9 @@ async def test_download_flood_waits_are_gated_and_staggered(monkeypatch, caplog)
 
 async def test_download_honors_flood_waits_over_30_seconds(monkeypatch):
     slept = []
-    monkeypatch.setattr(client_mod, "FloodWaitGate", lambda: InstantFloodWaitGate(slept))
+    # record sleeps instead of really waiting 42s: wzgram sleeps exactly the
+    # server-asked amount on transfer floods (the gate only warns once)
+    monkeypatch.setattr(client_mod, "asyncio", Asyncio(slept))
     dc = FloodDC(SIZE, floods=1, wait=42, step=0)
     client = make_e2e_client(dc, "long-flood", sessions=4, premium=True)
 
@@ -411,13 +393,12 @@ class FloodCdnDC(CdnDC):
         return super()._answer(query)
 
 
-async def test_cdn_flood_waits_are_gated_and_staggered(monkeypatch, caplog):
+async def test_cdn_flood_waits_sleep_the_plain_server_amount(monkeypatch, caplog):
     import logging
 
     slept = []
     monkeypatch.setattr(client_mod, "asyncio", Asyncio(slept))
     monkeypatch.setattr(session_mod, "asyncio", Asyncio(slept))
-    monkeypatch.setattr(client_mod, "FloodWaitGate", lambda: InstantFloodWaitGate(slept))
 
     dc = FloodCdnDC(SIZE, SIZE, floods=3, seed_hashes=True)
     client = make_e2e_client(dc, sessions=4, premium=True)
