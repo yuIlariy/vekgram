@@ -273,3 +273,14 @@ Between the connection and the workers sits a bounded queue. If handlers cannot 
 queue fills, and updates are dropped with a log line rather than growing memory without
 limit. Long-running work belongs in a task or a thread, not in the handler body — see
 :doc:`/features/performance` for the rest of the backpressure chain.
+
+Gap recovery
+------------
+
+vekgram repairs lost updates on its own, the way TDLib's ``UpdatesManager`` does with
+``updates.getDifference``: at start (unless ``skip_updates`` is set), when the updates
+watchdog notices the stream went quiet, on ``UpdatesTooLong`` / ``UpdateChannelTooLong``,
+and — as of v4.1.0 — the moment a ``seq`` jump is seen in a live ``Updates``/``UpdatesCombined``
+batch, which triggers one background :meth:`~pyrogram.Client.recover_gaps` (overlapping gaps
+share a single recovery). You can also call :meth:`~pyrogram.Client.recover_gaps` yourself to
+fetch what a client missed while it was offline.

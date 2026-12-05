@@ -1012,6 +1012,7 @@ class Client(Methods):
         self._last_update_monotonic = time.monotonic()
         self._state_marks = {}
         self._recovering = set()
+        self._last_seq: Optional[int] = None
 
         self.media_pool_reaper_task = None
         self.media_pool_reaper_event = asyncio.Event()
@@ -1623,6 +1624,16 @@ class Client(Methods):
             for state in pending_states.values():
                 await self._save_update_state(state)
 
+            # tdlib repairs update gaps the moment they are seen
+            # (UpdatesManager::repair_pts_gap / fill_gap): a seq jump in a live
+            # batch means updates were lost, so recover the difference in the
+            # background instead of waiting for the watchdog or UpdatesTooLong
+            seq = getattr(updates, "seq", None)
+            if seq:
+                if self._last_seq is not None and seq > self._last_seq + 1:
+                    self._recover_seq_gap()
+                self._last_seq = seq
+
             for key, pts in too_long.items():
                 self._recover_too_long(key, pts)
         elif isinstance(updates, (raw.types.UpdateShortMessage, raw.types.UpdateShortChatMessage)):
@@ -1698,8 +1709,25 @@ class Client(Methods):
         finally:
             self._recovering.discard(key)
 
+    def _recover_seq_gap(self):
+        # one background recovery at a time; the watchdog stays the backstop
+        if 0 in self._recovering:
+            return
+
+        self._recovering.add(0)
+        utils.run_in_background(self._recover_seq_gap_state(), self.loop)
+
+    async def _recover_seq_gap_state(self):
+        try:
+            await self.recover_gaps(0)
+        except Exception:
+            log.exception("Recovery after a seq gap failed")
+        finally:
+            self._recovering.discard(0)
+
     async def load_session(self):
         self._state_marks = {}
+        self._last_seq = None
         await self.storage.open()
 
         session_empty = any([
