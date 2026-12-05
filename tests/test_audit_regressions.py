@@ -4273,6 +4273,9 @@ class _QtsClient:
     def __init__(self):
         self.states = []
         self._state_marks = {}
+        self._recovering = set()
+        self._last_seq = None
+        self.loop = asyncio.get_event_loop()
 
         outer = self
 
@@ -4286,6 +4289,12 @@ class _QtsClient:
 
         self.storage = _Storage()
         self.dispatcher = _Dispatcher()
+
+    def _recover_seq_gap(self):
+        pass  # seq-gap recovery itself is covered in test_stability; stubbed here
+
+    async def recover_gaps(self, ids=None):
+        return (0, 0)
 
     async def fetch_peers(self, peers):
         return False
@@ -6694,10 +6703,14 @@ class _TooLongClient:
     _recover_too_long = pyrogram.Client._recover_too_long
     _recover_too_long_state = pyrogram.Client._recover_too_long_state
 
+    def _recover_seq_gap(self):
+        pass  # seq-gap recovery itself is covered in test_stability; stubbed here
+
     def __init__(self, states=(), replies=()):
         self.states = []
         self._state_marks = {}
         self._recovering = set()
+        self._last_seq = None
         self.skip_updates = False
         self.loop = None
         self.recovered = []

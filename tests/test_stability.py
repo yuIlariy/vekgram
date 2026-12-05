@@ -2032,10 +2032,15 @@ async def test_an_unchanged_peer_is_not_rewritten(storage):
 class _StateClient:
     handle_updates = pyrogram.Client.handle_updates
     _save_update_state = pyrogram.Client._save_update_state
+    _recover_seq_gap = pyrogram.Client._recover_seq_gap
+    _recover_seq_gap_state = pyrogram.Client._recover_seq_gap_state
 
     def __init__(self):
         self.states = []
         self._state_marks = {}
+        self._recovering = set()
+        self._last_seq = None
+        self.loop = asyncio.get_event_loop()
         self.enqueued = []
 
         outer = self
@@ -2083,6 +2088,75 @@ async def test_one_state_write_per_peer_per_batch():
     assert client.states[0][1] == 30, (
         f"the state kept must be the highest pts of the batch, got {client.states[0][1]}"
     )
+
+
+def _seq_batch(seq):
+    return raw.types.Updates(
+        updates=[
+            raw.types.UpdateNewMessage(
+                message=raw.types.MessageEmpty(id=1), pts=1, pts_count=1
+            )
+        ],
+        users=[],
+        chats=[],
+        date=1700000000,
+        seq=seq,
+    )
+
+
+async def test_a_seq_gap_in_a_live_batch_triggers_background_recovery():
+    # tdlib repairs update gaps the moment they are seen
+    # (UpdatesManager::repair_pts_gap): a seq jump in a live batch means
+    # updates were lost, so recover the difference instead of waiting for
+    # the watchdog or an UpdatesTooLong
+    client = _StateClient()
+    recovered = []
+
+    async def fake_recover_gaps(ids=None):
+        recovered.append(ids)
+        return (0, 0)
+
+    client.recover_gaps = fake_recover_gaps
+
+    await client.handle_updates(_seq_batch(1))
+    await client.handle_updates(_seq_batch(2))  # in order: no recovery
+    assert recovered == []
+
+    await client.handle_updates(_seq_batch(5))  # gap: 2 -> 5
+    for _ in range(100):
+        if recovered:
+            break
+        await asyncio.sleep(0.01)
+    assert recovered == [0], f"a seq gap must trigger recover_gaps(0), got {recovered}"
+
+    await client.handle_updates(_seq_batch(6))  # after the gap: no retrigger
+    await asyncio.sleep(0.05)
+    assert recovered == [0], f"recovery must fire once per gap, got {recovered}"
+
+
+async def test_seq_gap_recovery_is_not_stacked():
+    client = _StateClient()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def fake_recover_gaps(ids=None):
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return (0, 0)
+
+    client.recover_gaps = fake_recover_gaps
+
+    await client.handle_updates(_seq_batch(1))
+    await client.handle_updates(_seq_batch(4))  # gap: recovery starts
+    await started.wait()
+    await client.handle_updates(_seq_batch(9))  # another gap while recovering
+    release.set()
+    await asyncio.sleep(0.05)
+
+    assert calls == 1, f"overlapping seq gaps must share one background recovery, got {calls}"
 
 
 async def test_a_small_packet_is_decrypted_without_a_thread(monkeypatch):
