@@ -117,7 +117,9 @@ Releases are fully automatic and published with **PyPI Trusted Publishing (OIDC)
 ### Credits
 
 - [Pyrogram](https://github.com/pyrogram/pyrogram) by **Dan** — the original MTProto framework.
-- [wzgram](https://github.com/rjriajul/wzgram) by **rjriajul** — the base of this fork, including [WarpCrypto](https://github.com/rjriajul/WarpCrypto), the Rust crypto backend.
+- [wzgram](https://github.com/rjriajul/wzgram) by **rjriajul** — the base of this fork, including [WarpCrypto](https://github.com/rjriajul/WarpCrypto), the Rust crypto backend; vekgram matches wzgram's transfer pacing shape (start small, climb, hold at the server's limit).
+- [Kurigram](https://github.com/kurigram-org/kurigram) by **KurimuzonAkuma** and the kurigram-org team — inspiration for several robustness fixes ported into vekgram, notably the `BadMsgNotification` resend classification (resend only wrong `msg_id`/`msg_seqno` codes 16/17/32/33, raise the rest) from kurigram PR #577.
+- [TDLib](https://github.com/tdlib/td) by the **tdlib team** — Telegram's official C++ library; its `SessionConnection` `bad_msg_notification` error-code handling (td/mtproto/SessionConnection.cpp) is the reference for the same classification, and its network/retry design informs vekgram's reconnect and flood-wait gates.
 - **vekgram** by [yuIlariy](https://t.me/xspes) ([GitHub](https://github.com/yuIlariy)).
 
 ### Resources

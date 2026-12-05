@@ -889,6 +889,175 @@ async def test_bad_msg_notification_frees_the_msg_id_floor(clock):
     assert abs((resent >> 32) - int(clock["real"])) <= 1
 
 
+class _AnswerConn:
+    """Connection whose send() immediately answers pending results via handle_packet."""
+
+    code = None  # BadMsgNotification code to answer with, or None for a Pong
+    answers = None
+
+    def __init__(self, *args, **kwargs):
+        self.protocol = type("P", (), {"crypto_executor": None})()
+        self.closed = False
+
+    async def send(self, payload):
+        await self.session.handle_packet(b"reply")
+
+    async def close(self):
+        self.closed = True
+
+
+async def _send_with_bad_msg(monkeypatch, code):
+    from pyrogram.errors import BadMsgNotification
+
+    s = make_session()
+    conn = _AnswerConn()
+    conn.session = s
+    s.connection = conn
+    answers = []
+
+    async def fake_handle_packet(packet):
+        for result in list(s.results.values()):
+            if _AnswerConn.code is not None and len(answers) < _AnswerConn.max_answers:
+                answers.append(_AnswerConn.code)
+                result.value = raw.types.BadMsgNotification(
+                    bad_msg_id=0, bad_msg_seqno=0, error_code=_AnswerConn.code
+                )
+            else:
+                result.value = raw.types.Pong(msg_id=0, ping_id=0)
+            result.event.set()
+
+    monkeypatch.setattr(s, "handle_packet", fake_handle_packet)
+    monkeypatch.setattr(s.loop, "run_in_executor", lambda ex, fn, *a: _packed())
+    return s, answers
+
+
+async def test_send_resends_resendable_bad_msg_notification(monkeypatch):
+    # wrong msg_id/msg_seqno (16/17/32/33) is safe to resend under a new identity
+    # (kurigram #577, tdlib SessionConnection.cpp)
+    _AnswerConn.code = 32
+    _AnswerConn.max_answers = 2
+    try:
+        s, answers = await _send_with_bad_msg(monkeypatch, 32)
+        result = await s.send(raw.functions.Ping(ping_id=0), timeout=1)
+    finally:
+        _AnswerConn.code = None
+
+    assert isinstance(result, raw.types.Pong)
+    assert answers == [32, 32], f"resendable code 32 must resend within the retry budget: {answers}"
+
+
+async def test_send_raises_non_resendable_bad_msg_notification_without_resending(monkeypatch):
+    from pyrogram.errors import BadMsgNotification
+
+    for code in (18, 19, 20, 34, 35, 48, 64):
+        _AnswerConn.code = code
+        _AnswerConn.max_answers = 99
+        try:
+            s, answers = await _send_with_bad_msg(monkeypatch, code)
+            with pytest.raises(BadMsgNotification) as exc:
+                await s.send(raw.functions.Ping(ping_id=0), timeout=1)
+        finally:
+            _AnswerConn.code = None
+
+        assert exc.value.code == code, "the exception must carry the server error code"
+        assert answers == [code], (
+            f"code {code} is not resendable; the query must not be resent, got {answers}"
+        )
+
+
+class _BadMsgStartConn:
+    attempts = 0
+    code = 64  # non-resendable by default
+
+    def __init__(self, *args, **kwargs):
+        _BadMsgStartConn.attempts += 1
+        self.attempt = _BadMsgStartConn.attempts
+        self.protocol = type("P", (), {"crypto_executor": None})()
+        self.queue = asyncio.Queue()
+
+    async def connect(self):
+        pass
+
+    async def close(self):
+        pass
+
+    async def send(self, payload):
+        self.queue.put_nowait(b"reply")
+
+    async def recv(self):
+        return await self.queue.get()
+
+
+async def test_start_raises_fast_on_non_resendable_bad_msg_notification(monkeypatch, session_factory):
+    from pyrogram.errors import BadMsgNotification
+
+    _BadMsgStartConn.attempts = 0
+    _BadMsgStartConn.code = 64
+    monkeypatch.setattr(DummyClient, "connection_factory", _BadMsgStartConn)
+
+    s = session_factory()
+
+    async def fake_handle_packet(packet):
+        for result in list(s.results.values()):
+            result.value = raw.types.BadMsgNotification(
+                bad_msg_id=0, bad_msg_seqno=0, error_code=_BadMsgStartConn.code
+            )
+            result.event.set()
+
+    monkeypatch.setattr(s, "handle_packet", fake_handle_packet)
+    monkeypatch.setattr(s.loop, "run_in_executor", lambda ex, fn, *a: _packed())
+
+    started = asyncio.get_event_loop().time()
+    with pytest.raises(BadMsgNotification) as exc:
+        await asyncio.wait_for(s.start(max_attempts=4), timeout=5)
+
+    assert exc.value.code == 64
+    assert _BadMsgStartConn.attempts == 1, (
+        f"a non-resendable bad-msg notification is protocol-fatal: stop after 1 "
+        f"attempt, got {_BadMsgStartConn.attempts}"
+    )
+    assert asyncio.get_event_loop().time() - started < 4
+    await s.stop()
+
+
+async def test_start_restarts_on_resendable_bad_msg_notification(monkeypatch, session_factory):
+    _BadMsgStartConn.attempts = 0
+    _BadMsgStartConn.code = 32  # resendable: first attempt gets seqno-too-low
+    monkeypatch.setattr(DummyClient, "connection_factory", _BadMsgStartConn)
+
+    s = session_factory()
+
+    async def fake_handle_packet(packet):
+        for result in list(s.results.values()):
+            if _BadMsgStartConn.attempts == 1:
+                result.value = raw.types.BadMsgNotification(
+                    bad_msg_id=0, bad_msg_seqno=1, error_code=32
+                )
+            else:
+                result.value = raw.types.Pong(msg_id=0, ping_id=0)
+            result.event.set()
+
+    monkeypatch.setattr(s, "handle_packet", fake_handle_packet)
+    monkeypatch.setattr(s.loop, "run_in_executor", lambda ex, fn, *a: _packed())
+
+    slept = []
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(delay, *args):
+        slept.append(delay)
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    await asyncio.wait_for(s.start(max_attempts=4), timeout=5)
+
+    assert _BadMsgStartConn.attempts == 2, (
+        f"a resendable bad-msg notification must restart the session, got "
+        f"{_BadMsgStartConn.attempts} attempts"
+    )
+    await s.stop()
+
+
 async def test_stop_clears_stored_msg_ids_after_draining_packets(clock):
     s = make_session()
     s.stored_msg_ids.append(server_msg_id(clock["real"]))

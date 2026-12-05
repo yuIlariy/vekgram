@@ -37,7 +37,18 @@ class BadMsgNotification(Exception):
         64: "Invalid container."
     }
 
+    # Wrong `msg_id` or `msg_seqno` only: the server ignored the message, and the
+    # same query sent again under a new identity is accepted.
+    # https://core.telegram.org/mtproto/service_messages_about_messages#notice-of-ignored-error-message
+    # (same classification as kurigram #577 and tdlib's SessionConnection.cpp)
+    RESENDABLE_CODES = frozenset({16, 17, 32, 33})
+
+    # `msg_id` too low or too high: the client clock is off and has to be
+    # synchronized from the notification's msg_id before the resend.
+    CLOCK_CODES = frozenset({16, 17})
+
     def __init__(self, code):
+        self.code = code
         description = self.descriptions.get(code, "Unknown error code")
         super().__init__(f"[{code}] {description}")
 
