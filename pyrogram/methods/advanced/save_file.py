@@ -47,10 +47,13 @@ STALL_TIMEOUT = int(os.environ.get("VEKGRAM_UPLOAD_STALL_TIMEOUT", 900))
 READ_BUFFER = 4 * 1024 * 1024
 MAX_BATCH = 4 * 1024 * 1024
 PACER_BURST = 16  # wzgram's value: lets small uploads parallelize in one RTT window
+# wzgram's value: 2 upload workers per pooled session (bot 8x2=16 in flight),
+# not the per-connection in-flight cap - more workers only herd-flood the
+# server and the pacer has to cut the rate back down
 UPLOAD_WORKERS_PER_SESSION = max(
     1,
     min(
-        int(os.environ.get("VEKGRAM_UPLOAD_WORKERS_PER_SESSION", Session.MAX_INFLIGHT_MEDIA)),
+        int(os.environ.get("VEKGRAM_UPLOAD_WORKERS_PER_SESSION", 2)),
         Session.MAX_INFLIGHT_MEDIA,
     ),
 )
@@ -206,7 +209,13 @@ class SaveFile:
                         delay = min(2 ** attempt, 30)
                         err_str = str(e)
                         if isinstance(e, Flood):
-                            delay = max(0, e.value)
+                            # wzgram: cap the sleep at 300s and sleep exactly the
+                            # server-asked amount - the pacer's on_flood cut plus
+                            # the per-part pacer re-acquire already pace the
+                            # re-fire. The gate's arm() only keeps the log to one
+                            # warning per flood episode.
+                            if isinstance(e.value, int):
+                                delay = min(e.value, 300)
                             self.transfer_metrics.add("flood_waits")
                             self.transfer_metrics.add("flood_wait_seconds", delay)
                             self.transfer_metrics.add("retries")
@@ -216,7 +225,7 @@ class SaveFile:
                                 "Retrying upload part (attempt %d/%d): %s",
                                 attempt + 1, MAX_RETRIES, err_str[:120],
                             )
-                            await _flood_gate.wait(delay)
+                            await asyncio.sleep(delay)
                         else:
                             self.transfer_metrics.add("retries")
                             log.warning(
