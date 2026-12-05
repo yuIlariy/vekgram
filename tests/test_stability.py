@@ -771,6 +771,26 @@ async def test_update_batches_waiting_for_handlers_are_capped(monkeypatch, caplo
     assert "Dropped 60 update batches" in caplog.text
 
 
+async def test_failed_update_batches_are_logged_and_retrieved(caplog):
+    class FailingClient(DummyClient):
+        async def handle_updates(self, body):
+            raise RuntimeError("update handler failed")
+
+    session = make_session(FailingClient())
+
+    with caplog.at_level("ERROR", logger="pyrogram.session.session"):
+        session._schedule_update(None)
+
+        for _ in range(100):
+            if session._pending_updates == 0:
+                break
+            await asyncio.sleep(0)
+
+    assert session._pending_updates == 0
+    assert "Error handling update batch" in caplog.text
+    assert "RuntimeError: update handler failed" in caplog.text
+
+
 class FakeSession:
     def __init__(self, last_used: float, results=None):
         self.last_used = last_used
