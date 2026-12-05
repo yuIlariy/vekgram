@@ -173,6 +173,7 @@ class SQLiteStorage(Storage):
         self._write_count: int = 0
         self._flush_task: Optional[asyncio.Task] = None
         self._lock_fd: Optional[object] = None
+        self._username_lock = asyncio.Lock()
 
         if self.in_memory:
             self.database = ":memory:"
@@ -393,15 +394,28 @@ class SQLiteStorage(Storage):
         await self._maybe_commit()
 
     async def update_usernames(self, usernames: List[Tuple[int, List[str]]]):
-        if not usernames or self.conn is None:
+        if not usernames:
             return
-        await self.conn.executemany("DELETE FROM usernames WHERE id = ?", [(id,) for id, _ in usernames])
 
-        await self.conn.executemany(
-            "REPLACE INTO usernames (id, username) VALUES (?, ?)",
-            [(id, username) for id, usernames in usernames for username in usernames],
-        )
-        await self._maybe_commit()
+        deletes = [(peer_id,) for peer_id, _ in usernames]
+        inserts = [
+            (peer_id, username)
+            for peer_id, names in usernames
+            for username in names
+        ]
+
+        async with self._username_lock:
+            if self.conn is None:
+                return
+
+            await self.conn.executemany(
+                "DELETE FROM usernames WHERE id = ?", deletes
+            )
+            if inserts:
+                await self.conn.executemany(
+                    "REPLACE INTO usernames (id, username) VALUES (?, ?)", inserts
+                )
+            await self._maybe_commit()
 
     async def update_state(self, value: Tuple[int, int, int, int, int] = object):
         if self.conn is None:

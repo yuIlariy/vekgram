@@ -893,6 +893,43 @@ class TestPeers:
         await storage.update_peers([])
         await storage.update_usernames([])
 
+    async def test_sqlite_username_batches_do_not_interleave(self, tmp_path, monkeypatch):
+        sqlite = SQLiteStorage("username_batches", workdir=tmp_path, in_memory=True)
+        await sqlite.open()
+        await sqlite.update_peers([(1, 11, "user", None), (2, 22, "user", None)])
+
+        original_executemany = sqlite.conn.executemany
+        first_delete_started = asyncio.Event()
+        release_first_delete = asyncio.Event()
+        statements = []
+
+        async def controlled_executemany(sql, parameters):
+            statements.append((sql, parameters))
+            if sql.startswith("DELETE") and parameters[0][0] == 1:
+                first_delete_started.set()
+                await release_first_delete.wait()
+            return await original_executemany(sql, parameters)
+
+        monkeypatch.setattr(sqlite.conn, "executemany", controlled_executemany)
+
+        first = asyncio.create_task(sqlite.update_usernames([(1, ["first"])]))
+        await first_delete_started.wait()
+        second = asyncio.create_task(sqlite.update_usernames([(2, ["second"])]))
+        await asyncio.sleep(0)
+
+        assert [parameters[0][0] for _, parameters in statements] == [1], (
+            "a second username batch must wait until the first delete/insert "
+            "sequence finishes"
+        )
+
+        release_first_delete.set()
+        await asyncio.gather(first, second)
+
+        assert [parameters[0][0] for _, parameters in statements] == [1, 1, 2, 2]
+        assert (await sqlite.get_peer_by_username("first")).user_id == 1
+        assert (await sqlite.get_peer_by_username("second")).user_id == 2
+        await sqlite.close()
+
 
 class TestUpdateState:
     async def test_upsert_and_read(self, storage):

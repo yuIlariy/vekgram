@@ -655,8 +655,16 @@ class Session:
         self._pending_updates += 1
         task.add_done_callback(self._update_done)
 
-    def _update_done(self, _task):
+    def _update_done(self, task):
         self._pending_updates -= 1
+
+        if not task.cancelled():
+            error = task.exception()
+            if error is not None:
+                log.error(
+                    "Error handling update batch",
+                    exc_info=(type(error), error, error.__traceback__),
+                )
 
         if self._dropped_updates and self._pending_updates <= Session.MAX_PENDING_UPDATES // 2:
             log.warning("Dropped %s update batches while handlers were busy", self._dropped_updates)
