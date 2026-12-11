@@ -63,7 +63,7 @@ from pyrogram.errors import (
 )
 from pyrogram.handlers.handler import Handler
 from pyrogram.methods import Methods
-from pyrogram.methods.rate_limiter import AdaptiveBucket, FloodWaitGate
+from pyrogram.methods.rate_limiter import AdaptiveBucket, FloodWaitGate, TokenBucket
 from pyrogram.qrlogin import QRLogin
 from pyrogram.session import Auth, Session
 from pyrogram.storage import SQLiteStorage, Storage
@@ -2147,11 +2147,16 @@ class Client(Methods):
                 _pending_writes = set()
                 _done_count = 0
                 _total_chunks = 0
-                _getfile_rate = transfer_pacer(
-                    self, "download", dl_rate, max(dl_rate, 150), dl_burst
+                # a fresh pacer per file: each DC's transfer starts small and
+                # climbs on its own, so one DC's floods never drag the rate
+                # under another DC's in-flight workers - a pacer shared across
+                # DCs serializes them and parks the slow DCs at the dragged
+                # rate (this is what made DC 5/1 files crawl)
+                _getfile_rate = AdaptiveBucket(
+                    rate=dl_rate, ceiling=max(dl_rate, 150), burst=dl_burst
                 )
                 # bots and plain users are paced; premium users have the
-                # bandwidth and are left unpaced - wzgram's exact rule
+                # bandwidth and are left unpaced
                 _paced = _is_bot or not _is_premium
                 _dl_flood_gate = transfer_flood_gate(self, "download")
 
@@ -2488,12 +2493,11 @@ class Client(Methods):
                 elif isinstance(r, raw.types.upload.FileCdnRedirect):
                     await _drop_prefetch()
 
-                    # flat at the tier's base rate, like wzgram's plain CDN token
-                    # bucket: the CDN path never ramps above the start rate (no
-                    # climb-into-flood), it only backs off x0.85 on floods
-                    _cdn_rate = transfer_pacer(
-                        self, "cdn-download", dl_rate, dl_rate, dl_burst
-                    )
+                    # a fresh flat token bucket per file: the CDN path never
+                    # ramps above the tier's base rate (no climb-into-flood),
+                    # and being per-file it is never dragged down by floods on
+                    # other DCs' files
+                    _cdn_rate = TokenBucket(rate=dl_rate, burst=dl_burst)
                     _cdn_flood_gate = transfer_flood_gate(self, "cdn-download")
                     _report_tasks = set()
                     _stop_requested = False
@@ -2647,11 +2651,10 @@ class Client(Methods):
                                                     "flood_wait_seconds", amount
                                                 )
                                                 self.transfer_metrics.add("retries")
-                                                _cdn_rate.on_flood()
-                                                # arm() only keeps the log to one warning
-                                                # per episode; wzgram sleeps exactly the
-                                                # server-asked amount, and the pacer paces
-                                                # the re-fire
+                                                # a flat token bucket has no rate to cut on
+                                                # flood; arm() only keeps the log to one
+                                                # warning per episode, and the sleep is the
+                                                # plain server-asked amount
                                                 warn = await _cdn_flood_gate.arm(amount)
                                                 (log.warning if warn else log.debug)(
                                                     '[%s] Waiting for %s seconds before continuing (required by "upload.GetCdnFile")',
@@ -2678,7 +2681,8 @@ class Client(Methods):
                                                         _reupload_done.set()
                                                 continue
 
-                                            _cdn_rate.on_success()
+                                            # a flat token bucket never ramps, so
+                                            # there is no success hook to call
                                             break
 
                                         chunk = r2.bytes

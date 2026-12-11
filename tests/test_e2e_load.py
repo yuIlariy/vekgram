@@ -559,3 +559,42 @@ async def test_a_flood_herd_does_not_collapse_the_transfer(tmp_path):
         "converge the pacer below the server rate after the first episode; "
         "a big starting burst shows up here as dozens of floods"
     )
+
+
+async def test_each_download_gets_a_fresh_pacer_so_one_dcs_floods_do_not_drag_others(tmp_path, monkeypatch):
+    # a pacer shared across files/DCs lets one DC's floods drag the rate under
+    # every other DC's in-flight workers (the DC 5/1 slowdown); each get_file
+    # must build its own bucket, starting at the tier base rate
+    import pyrogram.client as client_mod
+
+    real_bucket = client_mod.AdaptiveBucket
+    created = []
+    rate_at_creation = []
+
+    def recording_bucket(*args, **kwargs):
+        b = real_bucket(*args, **kwargs)
+        created.append(b)
+        rate_at_creation.append(b.rate)
+        return b
+
+    monkeypatch.setattr(client_mod, "AdaptiveBucket", recording_bucket)
+
+    size = 8 * CHUNK
+    dc = FakeDC(size, step=0.0)
+    client = make_client(dc, bot=True)
+
+    await download_to(client, size, tmp_path / "a.bin")
+    assert len(created) == 1
+
+    # simulate the first file's pacer having been dragged down by floods
+    created[0].rate = 1.0
+
+    await download_to(client, size, tmp_path / "b.bin")
+
+    assert len(created) == 2 and created[0] is not created[1], (
+        "each get_file must build its own pacer instance"
+    )
+    assert rate_at_creation[1] == 16.0, (
+        f"the second file's pacer must start at the 16 rps tier base, not inherit "
+        f"the dragged rate; got {rate_at_creation[1]}"
+    )

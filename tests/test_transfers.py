@@ -1690,8 +1690,13 @@ def test_transfer_pacers_match_the_wzgram_shape():
     client_src = (root / "pyrogram" / "client.py").read_text(encoding="utf-8")
     save_src = (root / "pyrogram" / "methods" / "advanced" / "save_file.py").read_text(encoding="utf-8")
 
-    assert 'self, "download", dl_rate, max(dl_rate, 150), dl_burst' in client_src
-    assert 'self, "cdn-download", dl_rate, dl_rate, dl_burst' in client_src
+    # downloads pace per file, never per account: a shared pacer lets one
+    # DC's floods drag the rate under every other DC's workers (the DC 5/1
+    # slowdown). Direct path: fresh AdaptiveBucket climbing to max(rate, 150);
+    # CDN path: fresh flat TokenBucket at the base rate
+    assert "AdaptiveBucket(\n                    rate=dl_rate, ceiling=max(dl_rate, 150), burst=dl_burst\n                )" in client_src
+    assert "TokenBucket(rate=dl_rate, burst=dl_burst)" in client_src
+    assert "transfer_pacer(self" not in client_src  # downloads never call the shared per-account pacer
     assert 'self, "upload", rate_limit, max(rate_limit, 300), PACER_BURST' in save_src
     assert "_paced = _is_bot or not _is_premium" in client_src
     assert "_paced = is_bot or not is_premium" in save_src
@@ -1703,4 +1708,5 @@ def test_transfer_pacers_match_the_wzgram_shape():
     assert "_cdn_flood_gate.wait(" not in client_src
     assert "_flood_gate.wait(" not in save_src
     assert client_src.count("await asyncio.sleep(amount)") == 3  # worker + first chunk + CDN
+    assert "_cdn_rate.on_flood()" not in client_src  # flat token bucket has no rate to cut
     assert "await asyncio.sleep(delay)" in save_src  # upload part retry

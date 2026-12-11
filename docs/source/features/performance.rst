@@ -152,14 +152,18 @@ account-wide gate is kept only to log **one** warning per flood episode instead 
 worker. Transfer retries honor the server's full wait value and stop after a bounded number of
 attempts. The session has its own gate for ordinary RPC calls and connection resets, and
 transient 5xx (500/502/503/504…) retries are coordinated across an account's sessions; only
-non-5xx RPC errors surface immediately. The transfer pacers are shared per account and adaptive with gentle convergence
-(the wzgram shape): on a ``FLOOD_WAIT`` the rate is
+non-5xx RPC errors surface immediately. **Download pacers are built fresh per file** — never
+shared across files or DCs, so one DC's floods cannot drag the rate under another DC's
+in-flight workers (a shared pacer is exactly what made files on some DCs crawl while others
+ran full speed). The upload pacer stays shared per account. Both are adaptive with gentle
+convergence: on a ``FLOOD_WAIT`` the rate is
 cut ×``VEKGRAM_FLOOD_BACKOFF`` (default 0.85) **at most once per second**, so a herd of floods
 inside one second applies a single gentle cut and the rate settles just under the server's
 limit instead of collapsing — a hard cut would park every flooded worker for the whole wait and
-cost repeated full-length flood waits. On clean seconds the rate ramps back up slowly (+0.5/s
-after 2 s without floods for downloads, +1/s for uploads) toward a high ceiling, like the
-direct download pacer.
+cost repeated full-length flood waits. On clean seconds the download rate ramps back up slowly
+(+0.5/s after 2 s without floods) toward its high ceiling; the CDN path stays flat at the tier's
+base rate (a plain token bucket per file, no climb-into-flood). Upload ramps +1/s toward
+max(rate, 300).
 
 Download tiers (``VEKGRAM_DL_POOL_*``, ``VEKGRAM_DL_WORKERS_*``, ``VEKGRAM_DL_RATE_*``,
 ``VEKGRAM_DL_BURST_*``) are **wzgram's exact values**: 5 sessions / 3 workers per session /
