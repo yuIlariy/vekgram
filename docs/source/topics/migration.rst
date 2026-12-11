@@ -1,19 +1,20 @@
 Migrating to vekgram
 ====================
 
-vekgram is a drop-in replacement for Pyrogram and for wzgram: the distribution
-is ``vekgram``, and the imports ``pyrogram``, ``vekgram`` and ``wzgram`` are all
-aliases of one module, so an existing codebase runs unchanged whether it says
-``from pyrogram import ...``, ``from vekgram import ...`` or ``from wzgram import ...``.
+vekgram is a drop-in replacement for Pyrogram: the distribution is
+``vekgram``, and the imports ``pyrogram`` and ``vekgram`` are aliases of one
+module — so is ``wzgram``, for projects coming from that fork. An existing
+codebase runs unchanged whether it says ``from pyrogram import ...``,
+``from vekgram import ...`` or ``from wzgram import ...``.
 
 .. code-block:: bash
 
-    $ pip uninstall pyrogram wzgram
+    $ pip uninstall pyrogram  # only if the old distribution is still installed
     $ pip install "vekgram[fast]"
 
 ``vekgram[fast]`` installs both speed extras — ``uvloop`` (Linux/macOS, CPython)
 and ``warpcrypto`` (Rust crypto; also a core dependency of plain ``vekgram``) —
-exactly like ``wzgram[fast]`` did. See :doc:`/topics/speedups`.
+out of the box. See :doc:`/topics/speedups`.
 
 .. code-block:: python
 
@@ -25,16 +26,16 @@ copy of it — ``vekgram.Client is pyrogram.Client`` — so an existing Pyrogram
 codebase runs unchanged. Use the ``pyrogram`` import only for that; new code
 should say ``vekgram``.
 
-Do not install ``pyrogram``, ``wzgram`` and ``vekgram`` side by side — they provide the same
-``pyrogram`` module and whichever was installed last wins.
+Only one distribution may provide the ``pyrogram`` module: if another one is
+installed alongside vekgram, the two shadow each other — uninstall the other
+one first.
 
 What changes in practice
 ------------------------
 
 - **Session strings start with ``VK_``.** Strings exported by vekgram begin with
-  ``VK_``; older ``WZ_`` strings (from wzgram and earlier vekgram versions) still
-  decode, and ``WZ_``-prefixed strings keep working everywhere a session string is
-  accepted. See :doc:`/features/session-strings`.
+  ``VK_``; older ``WZ_``-prefixed strings still decode everywhere a session
+  string is accepted. See :doc:`/features/session-strings`.
 - **Documentation lives at https://vekgram.com** (this site). The old
   ``yuilariy.github.io/vekgram`` Pages URL redirects here.
 - **Bot API 10.5 / TL layer 234 coverage is checked at build time** against the
@@ -54,6 +55,5 @@ environment variables (``VEKGRAM_*``), same file layout under ``pyrogram/``.
 
 .. note::
 
-    If you pinned ``wzgram`` in your requirements, replace the pin with
-    ``vekgram`` — the package names do not overlap, and both provide the
-    ``pyrogram`` module.
+    If your requirements pin another distribution that provides the
+    ``pyrogram`` module, replace that pin with ``vekgram``.

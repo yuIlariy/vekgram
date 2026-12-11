@@ -38,7 +38,7 @@
     <div class="vg-cards">
       <a class="vg-card" href="topics/migration/">
         <h3>Drop-in replacement</h3>
-        <p>Install <code>vekgram</code>, keep <code>from pyrogram import ...</code> or <code>from wzgram import ...</code> — all three names are one module, so existing Pyrogram/wzgram code runs unchanged.</p>
+        <p>Install <code>vekgram</code>, keep <code>from pyrogram import ...</code> — one module under all its import names, so existing Pyrogram code runs unchanged.</p>
       </a>
       <a class="vg-card" href="features/performance/">
         <h3>Built for renamer bots</h3>
@@ -76,7 +76,7 @@
       </a>
       <a class="vg-card" href="topics/migration/">
         <h3>Migrating?</h3>
-        <p>From Pyrogram or wzgram to vekgram: what changed, what didn't.</p>
+        <p>Migrating from Pyrogram: what changed, what didn't.</p>
         <span class="vg-card-cta">topics/migration &rarr;</span>
       </a>
       <a class="vg-card" href="topics/speedups/">

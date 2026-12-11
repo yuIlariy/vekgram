@@ -46,9 +46,10 @@ If a version number prints, you are done.
 
 .. note::
 
-    Do not install ``pyrogram`` and ``vekgram`` side by side. They provide the same
-    ``pyrogram`` module and whichever was installed last wins, which is a confusing way to
-    find out. Run ``pip uninstall pyrogram`` first if it is already there.
+    vekgram provides the ``pyrogram`` module, so it must not share an environment
+    with another distribution that also provides it — the two would shadow each
+    other. If such a distribution is already installed, uninstall it first
+    (``pip uninstall <that-distribution>``).
 
 Use a virtual environment
 -------------------------
