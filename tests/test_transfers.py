@@ -1697,7 +1697,13 @@ def test_transfer_pacers_match_the_wzgram_shape():
     assert "AdaptiveBucket(\n                    rate=dl_rate, ceiling=max(dl_rate, 150), burst=dl_burst\n                )" in client_src
     assert "TokenBucket(rate=dl_rate, burst=dl_burst)" in client_src
     assert "transfer_pacer(self" not in client_src  # downloads never call the shared per-account pacer
-    assert 'self, "upload", rate_limit, max(rate_limit, 300), PACER_BURST' in save_src
+    assert "transfer_pacer(" not in save_src and "transfer_flood_gate(" not in save_src
+    # uploads also pace per file: fresh AdaptiveBucket climbing to max(rate, 300)
+    assert (
+        "AdaptiveBucket(\n"
+        "                rate=rate_limit, ceiling=max(rate_limit, 300), burst=PACER_BURST, step=1.0\n"
+        "            )"
+    ) in save_src
     assert "_paced = _is_bot or not _is_premium" in client_src
     assert "_paced = is_bot or not is_premium" in save_src
 

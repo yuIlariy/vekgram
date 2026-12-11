@@ -598,3 +598,45 @@ async def test_each_download_gets_a_fresh_pacer_so_one_dcs_floods_do_not_drag_ot
         f"the second file's pacer must start at the 16 rps tier base, not inherit "
         f"the dragged rate; got {rate_at_creation[1]}"
     )
+
+
+async def test_each_upload_gets_a_fresh_pacer(tmp_path, monkeypatch):
+    # same rule as downloads: one file's floods must not drag another file's
+    # upload rate - each save_file builds its own pacer at the tier base
+    import pyrogram.methods.advanced.save_file as save_mod
+
+    real_bucket = save_mod.AdaptiveBucket
+    created = []
+    rate_at_creation = []
+
+    def recording_bucket(*args, **kwargs):
+        b = real_bucket(*args, **kwargs)
+        created.append(b)
+        rate_at_creation.append(b.rate)
+        return b
+
+    monkeypatch.setattr(save_mod, "AdaptiveBucket", recording_bucket)
+
+    size = 8 * CHUNK
+    path = tmp_path / "up.bin"
+    with open(path, "wb") as handle:
+        handle.truncate(size)
+
+    dc = FakeDC(size, step=0.0)
+    client = make_client(dc, bot=True)
+    await client.storage.open()
+
+    await client.save_file(str(path))
+    assert len(created) == 1
+
+    created[0].rate = 1.0  # simulate the first upload's pacer dragged by floods
+
+    await client.save_file(str(path))
+
+    assert len(created) == 2 and created[0] is not created[1], (
+        "each save_file must build its own pacer instance"
+    )
+    assert rate_at_creation[1] == 32.0, (
+        f"the second upload's pacer must start at the 32 rps bot tier base, not "
+        f"inherit the dragged rate; got {rate_at_creation[1]}"
+    )

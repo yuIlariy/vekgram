@@ -131,8 +131,6 @@ def _resources_for_loop(loop: asyncio.AbstractEventLoop) -> dict:
     if resources is None:
         resources = {
             "semaphores": {},
-            "pacers": {},
-            "flood_gates": {},
             "server_error_gates": {},
         }
         _transfer_resources[loop] = resources
@@ -202,46 +200,6 @@ def transfer_priority_budget(
         )
 
     return budget
-
-
-def transfer_pacer(
-    client: "Client",
-    name: str,
-    rate: float,
-    ceiling: float,
-    burst: float,
-) -> AdaptiveBucket:
-    """Share an adaptive request-rate budget across clients for one account."""
-    account_id = getattr(getattr(client, "me", None), "id", None)
-    if account_id is None:
-        account_id = ("client", getattr(client, "name", id(client)))
-
-    pacers = _resources_for_loop(client.loop)["pacers"]
-    key = (name, account_id)
-    pacer = pacers.get(key)
-
-    if pacer is None:
-        pacer = AdaptiveBucket(rate=rate, ceiling=ceiling, burst=burst)
-        pacers[key] = pacer
-
-    return pacer
-
-
-def transfer_flood_gate(client: "Client", name: str) -> FloodWaitGate:
-    """Return an account-wide flood-wait gate for this transfer method."""
-    account_id = getattr(getattr(client, "me", None), "id", None)
-    if account_id is None:
-        account_id = ("client", getattr(client, "name", id(client)))
-
-    gates = _resources_for_loop(client.loop)["flood_gates"]
-    key = (name, account_id)
-    gate = gates.get(key)
-
-    if gate is None:
-        gate = FloodWaitGate()
-        gates[key] = gate
-
-    return gate
 
 
 def transfer_server_error_gate(client: "Client", dc_id: int) -> FloodWaitGate:
@@ -2158,7 +2116,9 @@ class Client(Methods):
                 # bots and plain users are paced; premium users have the
                 # bandwidth and are left unpaced
                 _paced = _is_bot or not _is_premium
-                _dl_flood_gate = transfer_flood_gate(self, "download")
+                # fresh per file: one file's flood episode must not mute or
+                # delay another file's logging/ pacing state
+                _dl_flood_gate = FloodWaitGate()
 
                 async def _worker(session):
                     nonlocal _done_count
@@ -2498,7 +2458,7 @@ class Client(Methods):
                     # and being per-file it is never dragged down by floods on
                     # other DCs' files
                     _cdn_rate = TokenBucket(rate=dl_rate, burst=dl_burst)
-                    _cdn_flood_gate = transfer_flood_gate(self, "cdn-download")
+                    _cdn_flood_gate = FloodWaitGate()  # fresh per file, like the CDN pacer
                     _report_tasks = set()
                     _stop_requested = False
                     _cdn_hashes = {h.offset: h for h in r.file_hashes}
