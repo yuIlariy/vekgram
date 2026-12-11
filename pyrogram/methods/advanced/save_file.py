@@ -33,6 +33,7 @@ from pyrogram import StopTransmission
 from pyrogram import raw
 from pyrogram import utils
 from pyrogram.errors import RPCError, Flood
+from pyrogram.methods.rate_limiter import AdaptiveBucket, FloodWaitGate
 from pyrogram.session import Session
 
 log = logging.getLogger(__name__)
@@ -155,7 +156,7 @@ class SaveFile:
         Raises:
             RPCError: In case of a Telegram RPC error.
         """
-        from pyrogram.client import ReadAhead, transfer_flood_gate, transfer_pacer
+        from pyrogram.client import ReadAhead
 
         queue_started = time.monotonic()
         async with self.save_file_semaphore.acquire(priority):
@@ -181,7 +182,9 @@ class SaveFile:
                         data = None
                         budget.release()
 
-            _flood_gate = transfer_flood_gate(self, "upload")
+            # fresh per upload: one file's flood episode must not affect
+            # another file's logging or pacing state
+            _flood_gate = FloodWaitGate()
 
             async def _send_part(session, data):
                 for attempt in range(MAX_RETRIES):
@@ -311,8 +314,11 @@ class SaveFile:
                 raise
 
             next_batch_task = None
-            _pacer = transfer_pacer(
-                self, "upload", rate_limit, max(rate_limit, 300), PACER_BURST
+            # a fresh pacer per upload (never shared across files): each file
+            # starts small, climbs to max(rate, 300) and holds there on its own,
+            # so one file's floods never drag another file's rate down
+            _pacer = AdaptiveBucket(
+                rate=rate_limit, ceiling=max(rate_limit, 300), burst=PACER_BURST, step=1.0
             )
             # bots and plain users are paced; premium users have the bandwidth
             # and are left unpaced - wzgram's exact rule

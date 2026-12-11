@@ -78,11 +78,13 @@ Budgets are process-wide
 ------------------------
 
 Transfer-slot, read-ahead, and disk-write budgets are shared by clients on the same event
-loop. Account request pacers and flood-wait gates are shared by clients for the same Telegram
-account on that loop. Transient server-error retries are also coordinated across sessions for
-the same account and datacenter, so a temporary 5xx does not trigger an independent retry
-storm on every pooled media connection. A 5xx is retried as a request failure; it does not mark
-the datacenter unavailable. Configure concurrency environment variables before creating the
+loop (they are process-wide concurrency/memory ceilings). Transfer **pacers and flood-wait
+gates are built fresh per file** — never shared across files or DCs, so one file's or one
+DC's floods cannot drag another file's rate down. Transient server-error retries are
+coordinated across sessions for the same account and datacenter only, so a temporary 5xx on
+one DC does not trigger an independent retry storm on every pooled media connection, and never
+touches other DCs. A 5xx is retried as a request failure; it does not mark the datacenter
+unavailable. Configure concurrency environment variables before creating the
 first client on the loop; that first client establishes the shared slot limits.
 
 ``VEKGRAM_MAX_READ_AHEAD`` (64) is the single ceiling on how much memory streaming may hold,
@@ -162,8 +164,8 @@ inside one second applies a single gentle cut and the rate settles just under th
 limit instead of collapsing — a hard cut would park every flooded worker for the whole wait and
 cost repeated full-length flood waits. On clean seconds the download rate ramps back up slowly
 (+0.5/s after 2 s without floods) toward its high ceiling; the CDN path stays flat at the tier's
-base rate (a plain token bucket per file, no climb-into-flood). Upload ramps +1/s toward
-max(rate, 300).
+base rate (a plain token bucket per file, no climb-into-flood). The **upload pacer is also
+fresh per file**, ramping +1/s toward max(rate, 300).
 
 Download tiers (``VEKGRAM_DL_POOL_*``, ``VEKGRAM_DL_WORKERS_*``, ``VEKGRAM_DL_RATE_*``,
 ``VEKGRAM_DL_BURST_*``) are **wzgram's exact values**: 5 sessions / 3 workers per session /

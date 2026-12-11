@@ -96,23 +96,26 @@ def test_transfer_limits_are_shared_and_env_tunable(monkeypatch):
         loop.close()
 
 
-async def test_transfer_pacers_and_flood_gates_are_shared_per_account():
+async def test_transfer_pacers_and_flood_gates_are_fresh_per_transfer_not_shared():
+    # one file's or DC's flood/pacing state must never leak into another
+    # transfer: the shared per-account pacer/flood-gate registries are gone,
+    # each get_file/save_file builds its own (pinned behaviorally in
+    # test_e2e_load). What stays shared is deliberate: the per-loop transfer
+    # semaphores (a process-wide concurrency/memory bound) and the per-DC
+    # 5xx server-error backoff gate (a DC-wide problem backs off that DC only).
+    assert not hasattr(client_mod, "transfer_pacer"), (
+        "transfer pacers must be fresh per file, not a shared per-account registry"
+    )
+    assert not hasattr(client_mod, "transfer_flood_gate"), (
+        "transfer flood gates must be fresh per file, not a shared per-account registry"
+    )
+
     first = pyrogram.Client("account-a1", api_id=1, api_hash="x", in_memory=True)
     second = pyrogram.Client("account-a2", api_id=1, api_hash="x", in_memory=True)
     other = pyrogram.Client("account-b", api_id=1, api_hash="x", in_memory=True)
     first.me = SimpleNamespace(id=42)
     second.me = SimpleNamespace(id=42)
     other.me = SimpleNamespace(id=43)
-
-    assert client_mod.transfer_pacer(first, "upload", 32, 300, 16) is (
-        client_mod.transfer_pacer(second, "upload", 32, 300, 16)
-    )
-    assert client_mod.transfer_flood_gate(first, "upload") is (
-        client_mod.transfer_flood_gate(second, "upload")
-    )
-    assert client_mod.transfer_pacer(first, "upload", 32, 300, 16) is not (
-        client_mod.transfer_pacer(other, "upload", 32, 300, 16)
-    )
 
     assert client_mod.transfer_server_error_gate(first, 4) is (
         client_mod.transfer_server_error_gate(second, 4)
