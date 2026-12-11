@@ -122,5 +122,5 @@ Troubleshooting
     or libc — which then needs a Rust toolchain. Upgrading pip first is usually enough, since
     an old pip rejects wheel tags it does not understand.
 
-**A ``pyrogram`` install shadowing vekgram**
-    See the note above — uninstall it.
+**A conflicting install shadowing vekgram**
+    See the note above.

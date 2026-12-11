@@ -9,7 +9,6 @@ codebase runs unchanged whether it says ``from pyrogram import ...``,
 
 .. code-block:: bash
 
-    $ pip uninstall pyrogram  # only if the old distribution is still installed
     $ pip install "vekgram[fast]"
 
 ``vekgram[fast]`` installs both speed extras — ``uvloop`` (Linux/macOS, CPython)
