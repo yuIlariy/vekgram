@@ -64,7 +64,7 @@ def _upload_tier_params(is_bot: bool, is_premium: bool) -> tuple:
     """Per-account upload tier: (SaveFilePart rate/s, session pool size).
 
     Each part is 512 KiB, so the rate in parts/s is twice the ceiling in MiB/s.
-    These are wzgram's exact tiers: the base rate starts small (32 parts/s for
+    These are the tuned tiers: the base rate starts small (32 parts/s for
     bots) and the pacer climbs to its high ceiling and holds at the server's
     limit; on FLOOD_WAIT the rate is cut x0.85 at most once per second.
     """

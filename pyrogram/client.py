@@ -430,15 +430,15 @@ def _download_tier_params(is_bot: bool, is_premium: bool) -> tuple:
     """Per-account download tier: (pool sessions, workers per session, GetFile rate/s, burst).
 
     Each chunk is 1 MiB, so the rate in requests/s is also the ceiling in MiB/s.
-    These are wzgram's exact tiers: the base rate starts small (16 rps for bots,
+    These are the tuned tiers: the base rate starts small (16 rps for bots,
     so a transfer begins gently under the server's limit, not as a herd) and the
     pacer then climbs to its high ceiling and holds at the server's limit; on
     FLOOD_WAIT the rate is cut x0.85 at most once per second, so it converges
     smoothly just under the limit instead of bursting and dropping. Pool and
-    worker counts are also wzgram's (5x3 for bots, 6x4 premium, 5x3 users), so
-    the number of concurrent GetFile requests matches what wzgram keeps in
-    flight; the worker count is still capped by the per-connection in-flight
-    limit no matter what the env override says.
+    worker counts (5x3 for bots, 6x4 premium, 5x3 users) set how many
+    concurrent GetFile requests stay in flight; the worker count is still
+    capped by the per-connection in-flight limit no matter what the env
+    override says.
     """
 
     def tier_workers(name: str, default: int) -> int:
