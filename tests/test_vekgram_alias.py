@@ -143,6 +143,6 @@ def test_the_alias_works_when_pyrogram_is_imported_first():
 def test_the_alias_ships_in_the_wheel():
     packages = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
 
-    assert 'packages = ["pyrogram", "vekgram"]' in packages, (
-        "the alias is importable from a checkout whether or not it is packaged"
+    assert 'packages = ["pyrogram", "vekgram", "wzgram"]' in packages, (
+        "the aliases are importable from a checkout whether or not they are packaged"
     )

@@ -109,7 +109,7 @@ exclude = [
 
 [tool.hatch.build.targets.wheel]
 ignore-vcs = true
-packages = ["pyrogram", "vekgram"]
+packages = ["pyrogram", "vekgram", "wzgram"]
 
 [tool.poe.tasks]
 test = "pytest --no-header -q"
