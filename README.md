@@ -16,7 +16,7 @@ Full documentation: [vekgram.com](https://vekgram.com/)
 
 </div>
 
-vekgram is a **drop-in replacement** for Pyrogram, with access to the latest Telegram features including **Gifts, Stories, Topics, Business Accounts**, and more. Import `vekgram`; `from pyrogram import ...` still resolves to the same module rather than a second copy of it, so an existing Pyrogram codebase runs unchanged. Coming from Pyrogram or wzgram? Read the [migration guide](https://vekgram.com/topics/migration/).
+vekgram is a **drop-in replacement** for Pyrogram, with access to the latest Telegram features including **Gifts, Stories, Topics, Business Accounts**, and more. Import `vekgram`; `from pyrogram import ...` still resolves to the same module rather than a second copy of it, so an existing Pyrogram codebase runs unchanged. Migrating an existing project? Read the [migration guide](https://vekgram.com/topics/migration/).
 
 ```python
 from vekgram import Client, filters
@@ -82,13 +82,13 @@ Or in `requirements.txt`:
 vekgram[fast]
 ```
 
-Requires Python 3.10+. `vekgram[fast]` additionally pulls in [uvloop](https://github.com/MagicStack/uvloop) on Linux and macOS (CPython); call `uvloop.install()` yourself to use it (see the [Speedups guide](https://vekgram.com/topics/speedups/)). Because `warpcrypto` is a core dependency, `vekgram[fast]` automatically installs **both uvloop and warpcrypto** — the same way `wzgram[fast]` did:
+Requires Python 3.10+. `vekgram[fast]` additionally pulls in [uvloop](https://github.com/MagicStack/uvloop) on Linux and macOS (CPython); call `uvloop.install()` yourself to use it (see the [Speedups guide](https://vekgram.com/topics/speedups/)). Because `warpcrypto` is a core dependency, `vekgram[fast]` automatically installs **both uvloop and warpcrypto** out of the box:
 
 ```bash
 pip install "vekgram[fast]"
 ```
 
-Do not install `pyrogram`, `wzgram` and `vekgram` side by side: they provide the same `pyrogram` module and whichever was installed last wins. Run `pip uninstall pyrogram wzgram` first if either is already there.
+Note: vekgram ships the `pyrogram` module. If another installed distribution also provides `pyrogram`, the two shadow each other — uninstall the other distribution first (`pip uninstall <that-distribution>`).
 
 ### Development
 
