@@ -1,9 +1,10 @@
 Migrating to vekgram
 ====================
 
-vekgram is a drop-in replacement for Pyrogram (and for wzgram): the distribution
-is ``vekgram``, but the import stays ``pyrogram``, so an existing codebase runs
-unchanged.
+vekgram is a drop-in replacement for Pyrogram and for wzgram: the distribution
+is ``vekgram``, and the imports ``pyrogram``, ``vekgram`` and ``wzgram`` are all
+aliases of one module, so an existing codebase runs unchanged whether it says
+``from pyrogram import ...``, ``from vekgram import ...`` or ``from wzgram import ...``.
 
 .. code-block:: bash
 
@@ -24,7 +25,7 @@ copy of it — ``vekgram.Client is pyrogram.Client`` — so an existing Pyrogram
 codebase runs unchanged. Use the ``pyrogram`` import only for that; new code
 should say ``vekgram``.
 
-Do not install ``pyrogram`` and ``vekgram`` side by side — they provide the same
+Do not install ``pyrogram``, ``wzgram`` and ``vekgram`` side by side — they provide the same
 ``pyrogram`` module and whichever was installed last wins.
 
 What changes in practice

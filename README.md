@@ -32,11 +32,11 @@ async def hello(client, message):
 app.run()
 ```
 
-`from pyrogram import Client, filters` works too — both names are one module: `vekgram.types.Message is pyrogram.types.Message`.
+`from pyrogram import Client, filters` and `from wzgram import Client, filters` work too — all three names are one module: `wzgram.types.Message is vekgram.types.Message is pyrogram.types.Message`.
 
 ### Key Features
 
-- **Drop-in Replacement** — New code says `from vekgram import ...`; existing `from pyrogram import ...` codebases migrate with zero changes, since both names are one module.
+- **Drop-in Replacement** — New code says `from vekgram import ...`; existing `from pyrogram import ...` or `from wzgram import ...` codebases migrate with zero changes, since all three names are one module.
 - **Up-to-Date** — Bot API 10.5 (November 22, 2026) and the latest TL layer: Gifts, Stories, Topics, Business Accounts, Giveaways, bot settings, widgets, rich messages.
 - **Async Natively** — Fully `async`/`await` throughout. Also usable synchronously via `app.run()` for convenience.
 - **Type-hinted** — Every type and method is annotated for excellent editor support.
@@ -88,7 +88,7 @@ Requires Python 3.10+. `vekgram[fast]` additionally pulls in [uvloop](https://gi
 pip install "vekgram[fast]"
 ```
 
-Do not install `pyrogram` and `vekgram` side by side: they provide the same `pyrogram` module and whichever was installed last wins. Run `pip uninstall pyrogram` first if it is already there.
+Do not install `pyrogram`, `wzgram` and `vekgram` side by side: they provide the same `pyrogram` module and whichever was installed last wins. Run `pip uninstall pyrogram wzgram` first if either is already there.
 
 ### Development
 
