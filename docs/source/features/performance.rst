@@ -341,3 +341,17 @@ Connection stability rides on the same gates: staggered, jittered session-start 
 per-DC coordination of transient 5xx backoffs, clock resync on ``msg_id`` notifications,
 and resend-only-on-resendable-codes handling, so a brief server hiccup backs off that DC
 without stampeding it — and without touching any other DC.
+
+Connection stability
+--------------------
+
+When the server closes a connection ("Connection closed by the server", a reset, or a
+transport error), the receive loop fails every in-flight request immediately (they retry
+through the normal invoke path), then **waits a short jittered moment (0.5–2 s) before
+reconnecting** — an instant new connection after a server-side close invites another
+close and, from pooled sessions, a synchronized reconnect storm. From there the session
+restarts with exponential, jittered backoff (up to ``Session.MAX_RETRIES`` attempts), the
+clock is resynced from any ``msg_id`` notification, only resendable bad-message codes are
+resent, and a per-DC gate coordinates 5xx backoffs so one DC's hiccup never touches another.
+Keepalive pings run every 5 s on the main session (30 s on media/CDN pool sessions) with ±20 %
+drift, so idle connections stay alive without ticking like a metronome.
