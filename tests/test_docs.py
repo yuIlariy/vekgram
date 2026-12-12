@@ -434,3 +434,25 @@ def test_contributors_lists_only_vekgram_contributors():
     assert not any("SilentDemonSD" in c for c in contributors), (
         "SilentDemonSD contributed to wzgram, not to vekgram; he does not belong here"
     )
+
+
+def test_every_static_file_referenced_by_the_docs_exists():
+    """Every ``/_static/...`` path used in the docs must exist on disk.
+
+    Sphinx copies ``_static/`` to the site root, so a missing file is a
+    broken image/asset on vekgram.com (e.g. /_static/img/mtproto-vs-bot-api.png).
+    """
+
+    docs = ROOT / "docs" / "source"
+    static = docs / "_static"
+    referenced = set()
+
+    for rst in docs.rglob("*.rst"):
+        referenced.update(re.findall(r"//_static/([^\s\"'<>)]+)", rst.read_text(encoding="utf-8")))
+
+    assert referenced, "expected at least one _static reference in the docs"
+
+    for rel in sorted(referenced):
+        assert (static / rel).exists(), (
+            f"docs reference /_static/{rel} but docs/source/_static/{rel} does not exist"
+        )
