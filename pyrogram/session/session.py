@@ -736,6 +736,7 @@ class Session:
                 self._fail_pending(ConnectionResetError(str(e) or type(e).__name__))
 
                 if self.is_started.is_set():
+                    await self._reconnect_delay()
                     await self._safe_restart()
                 break
 
@@ -747,6 +748,7 @@ class Session:
                 self._fail_pending(ConnectionResetError(reason))
 
                 if self.is_started.is_set():
+                    await self._reconnect_delay()
                     await self._safe_restart()
 
                 break
@@ -783,6 +785,20 @@ class Session:
             await self.restart()
         except (Exception, asyncio.CancelledError) as e:
             log.error("Session restart failed: %s", e)
+
+    async def _reconnect_delay(self):
+        # An unexpected close (server-side idle timeout, reset, transport
+        # error) must not be answered with an instant new connection: give
+        # the server a short, jittered breath. Bounded, so recovery stays fast;
+        # randomized, so pooled sessions reconnecting after an outage do not
+        # line up into a reconnect storm. Skipped entirely during a deliberate
+        # teardown/stop.
+        if self._teardown_started or self._stopping:
+            return
+
+        delay = random.uniform(0.5, 2.0)
+        log.info("Connection lost; reconnecting in %.1fs", delay)
+        await asyncio.sleep(delay)
 
     async def send(self, data: TLObject, wait_response: bool = True, timeout: float = WAIT_TIMEOUT,
                    retry: int = 0):

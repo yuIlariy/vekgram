@@ -1343,3 +1343,72 @@ def test_transfer_flood_sleep_is_never_shorter_than_the_server_asked():
             waited = amount + flood_wait_jitter(amount)
             assert waited >= amount, (amount, waited)
             assert waited <= amount + min(1.0, amount * 0.2 + 0.1) + 1e-9, (amount, waited)
+
+
+async def test_an_unexpected_close_waits_a_jittered_moment_before_reconnecting(monkeypatch):
+    s = make_session()
+    s.is_started.set()
+
+    class ClosedConn(FakeConn):
+        async def recv(self):
+            return b""  # the server closed the connection
+
+    s.connection = ClosedConn()
+
+    sleeps = []
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(delay, *args):
+        sleeps.append(delay)
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    restarts = []
+
+    async def record_restart():
+        # snapshot the sleeps seen so far: the delay must precede the restart
+        restarts.append(list(sleeps))
+
+    monkeypatch.setattr(s, "_safe_restart", record_restart)
+
+    await s.recv_worker()
+
+    assert restarts, "a live session that lost its connection must restart"
+    assert len(sleeps) == 1 and 0.5 <= sleeps[0] <= 2.0, (
+        f"exactly one jittered reconnect delay in [0.5, 2.0] before the restart, "
+        f"got {sleeps}"
+    )
+    assert restarts[0] and 0.5 <= restarts[0][0] <= 2.0, (
+        "the reconnect delay must happen BEFORE the restart, not after"
+    )
+
+
+async def test_a_deliberate_stop_adds_no_reconnect_delay(monkeypatch):
+    s = make_session()
+    s.is_started.set()
+    s._stopping = True
+
+    class ClosedConn(FakeConn):
+        async def recv(self):
+            return b""
+
+    s.connection = ClosedConn()
+
+    sleeps = []
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(delay, *args):
+        sleeps.append(delay)
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    async def noop_restart():
+        pass
+
+    monkeypatch.setattr(s, "_safe_restart", noop_restart)
+
+    await s.recv_worker()
+
+    assert not sleeps, f"a deliberate teardown must not wait before exiting, got {sleeps}"
