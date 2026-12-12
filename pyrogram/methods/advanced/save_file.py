@@ -35,6 +35,7 @@ from pyrogram import utils
 from pyrogram.errors import RPCError, Flood
 from pyrogram.methods.rate_limiter import AdaptiveBucket, FloodWaitGate
 from pyrogram.session import Session
+from pyrogram.session.session import flood_wait_jitter
 
 log = logging.getLogger(__name__)
 
@@ -228,14 +229,14 @@ class SaveFile:
                                 "Retrying upload part (attempt %d/%d): %s",
                                 attempt + 1, MAX_RETRIES, err_str[:120],
                             )
-                            await asyncio.sleep(delay)
+                            await asyncio.sleep(delay + flood_wait_jitter(delay))
                         else:
                             self.transfer_metrics.add("retries")
                             log.warning(
                                 "Retrying upload part (attempt %d/%d): %s",
                                 attempt + 1, MAX_RETRIES, err_str[:120],
                             )
-                            await asyncio.sleep(delay)
+                            await asyncio.sleep(delay + flood_wait_jitter(delay))
 
             async def read_batch():
                 batch_size = min(PART_SIZE * n_workers, MAX_BATCH)

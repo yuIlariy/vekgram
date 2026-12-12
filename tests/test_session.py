@@ -1330,3 +1330,16 @@ async def test_flood_premium_wait_is_not_capped_for_premium(monkeypatch):
     assert len(slept) == 1 and 4 <= slept[0] <= 6, (
         f"a premium account waits the full (small) premium wait: slept {slept}"
     )
+
+
+def test_transfer_flood_sleep_is_never_shorter_than_the_server_asked():
+    # the stealth jitter only adds a tail: amount + flood_wait_jitter(amount)
+    # must stay >= amount for every FLOOD_WAIT value, so a retry never fires
+    # earlier than the server asked
+    from pyrogram.session.session import flood_wait_jitter
+
+    for amount in (1, 2, 5, 8, 17, 30, 60, 300):
+        for _ in range(200):
+            waited = amount + flood_wait_jitter(amount)
+            assert waited >= amount, (amount, waited)
+            assert waited <= amount + min(1.0, amount * 0.2 + 0.1) + 1e-9, (amount, waited)

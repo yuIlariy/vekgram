@@ -627,7 +627,12 @@ class Session:
 
         while True:
             try:
-                await asyncio.wait_for(self.ping_task_event.wait(), self.ping_interval)
+                # keepalives at exact intervals are a bot fingerprint; a human
+                # client's ping cadence drifts - jitter ±20%
+                await asyncio.wait_for(
+                    self.ping_task_event.wait(),
+                    self.ping_interval * random.uniform(0.8, 1.2),
+                )
             except asyncio.TimeoutError:
                 pass
             else:

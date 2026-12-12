@@ -134,9 +134,11 @@ async def test_a_long_upload_flood_wait_is_capped_at_300_like_wzgram(tmp_path, m
         lambda n: FloodWait(value=420, rpc_name="upload.SaveFilePart") if n == 1 else None,
     )
 
-    assert 300 in slept and 420 not in slept, (
-        f"slept {slept}; the flood sleep must be capped at 300s, wzgram's value"
+    # capped at 300s, plus the small stealth jitter tail (never below the cap)
+    assert len(slept) == 1 and 300 <= slept[0] <= 301, (
+        f"slept {slept}; the flood sleep must be capped at 300s (+jitter tail)"
     )
+    assert all(s < 420 for s in slept), slept
 
 
 async def test_a_503_storm_is_still_ridden_out(tmp_path, monkeypatch):
