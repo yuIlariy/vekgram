@@ -1713,6 +1713,17 @@ def test_transfer_pacers_match_the_wzgram_shape():
     assert "_dl_flood_gate.wait(" not in client_src
     assert "_cdn_flood_gate.wait(" not in client_src
     assert "_flood_gate.wait(" not in save_src
-    assert client_src.count("await asyncio.sleep(amount)") == 3  # worker + first chunk + CDN
+    # transfer floods sleep the server-asked amount PLUS a small random tail:
+    # never less than asked (rate ceiling preserved), but never metronomic
+    assert client_src.count("await asyncio.sleep(amount + flood_wait_jitter(amount))") == 3  # worker + first chunk + CDN
+    assert "await asyncio.sleep(amount)" not in client_src
+    assert save_src.count("await asyncio.sleep(delay + flood_wait_jitter(delay))") == 2  # upload flood retries
     assert "_cdn_rate.on_flood()" not in client_src  # flat token bucket has no rate to cut
-    assert "await asyncio.sleep(delay)" in save_src  # upload part retry
+    # stealth: paced waits carry +0..15% jitter, keepalive and watchdog intervals
+    # drift instead of ticking at exact marks (source-pinned; unit-tested in
+    # test_adaptive_bucket / test_session)
+    assert "pace_jitter((tokens - self._tokens)" in pathlib.Path(
+        __file__).resolve().parents[1].joinpath("pyrogram/methods/rate_limiter.py").read_text(encoding="utf-8")
+    assert "random.uniform(0.8, 1.2)" in pathlib.Path(
+        __file__).resolve().parents[1].joinpath("pyrogram/session/session.py").read_text(encoding="utf-8")
+    assert "UPDATES_WATCHDOG_INTERVAL * random.uniform(0.9, 1.1)" in client_src

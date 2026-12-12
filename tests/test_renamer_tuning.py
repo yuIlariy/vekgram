@@ -370,7 +370,8 @@ async def test_download_honors_flood_waits_over_30_seconds(monkeypatch):
         total += len(chunk)
 
     assert total == SIZE
-    assert slept == [42]
+    # the server-asked 42s plus a small random stealth tail - never shorter
+    assert len(slept) == 1 and 42 <= slept[0] <= 42 + 1.0, slept
     metrics = client.transfer_metrics.snapshot()
     assert metrics["flood_wait_seconds"] == 42
     assert metrics["errors"] == 0

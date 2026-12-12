@@ -23,6 +23,18 @@ import time
 from typing import Dict, Optional
 
 
+def pace_jitter(delay: float) -> float:
+    """Randomize a paced wait by up to +15% — never less.
+
+    A bucket that fires at exact intervals looks like a bot; a human (or a
+    well-behaved client) has noise in its timing. Jittering only ever *adds*
+    delay, so the rate ceiling is preserved and flooding is never made worse —
+    it just stops looking metronomic.
+    """
+
+    return delay * random.uniform(1.0, 1.15)
+
+
 class TokenBucket:
     def __init__(self, rate: float, burst: Optional[float] = None):
         self._rate = rate
@@ -81,7 +93,7 @@ class TokenBucket:
                     self._total_taken += tokens
                     return
 
-                await asyncio.sleep((tokens - self._tokens) / max(self._rate, 0.0001))
+                await asyncio.sleep(pace_jitter((tokens - self._tokens) / max(self._rate, 0.0001)))
 
     def congestion(self) -> float:
         if self._burst <= 0:

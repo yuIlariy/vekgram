@@ -24,6 +24,7 @@ import inspect
 import logging
 import math
 import os
+import random
 import platform
 import re
 import shutil
@@ -66,6 +67,7 @@ from pyrogram.methods import Methods
 from pyrogram.methods.rate_limiter import AdaptiveBucket, FloodWaitGate, TokenBucket
 from pyrogram.qrlogin import QRLogin
 from pyrogram.session import Auth, Session
+from pyrogram.session.session import flood_wait_jitter
 from pyrogram.storage import SQLiteStorage, Storage
 from pyrogram.types import LinkPreviewOptions, ListenerRegistry, TermsOfService, User
 from pyrogram.utils import ainput
@@ -1020,8 +1022,12 @@ class Client(Methods):
 
     async def updates_watchdog(self):
         while True:
+            # a watchdog firing at exact 15-minute marks is a fingerprint;
+            # jitter the interval ±10% (never shorter, so it never polls more)
+            interval = self.UPDATES_WATCHDOG_INTERVAL * random.uniform(0.9, 1.1)
+
             try:
-                await asyncio.wait_for(self.updates_watchdog_event.wait(), self.UPDATES_WATCHDOG_INTERVAL)
+                await asyncio.wait_for(self.updates_watchdog_event.wait(), interval)
             except asyncio.TimeoutError:
                 pass
             else:
@@ -1029,7 +1035,7 @@ class Client(Methods):
 
             idle = time.monotonic() - self._last_update_monotonic
 
-            if idle > self.UPDATES_WATCHDOG_INTERVAL:
+            if idle > interval:
                 try:
                     await self.invoke(raw.functions.updates.GetState())
 
@@ -2175,7 +2181,7 @@ class Client(Methods):
                                         '[%s] Waiting for %s seconds before continuing (required by "upload.GetFile")',
                                         self.name, amount,
                                     )
-                                    await asyncio.sleep(amount)
+                                    await asyncio.sleep(amount + flood_wait_jitter(amount))
                         except BaseException:
                             slots.release()
                             raise
@@ -2321,7 +2327,7 @@ class Client(Methods):
                                     '[%s] Waiting for %s seconds before continuing (required by "upload.GetFile")',
                                     self.name, amount,
                                 )
-                                await asyncio.sleep(amount)
+                                await asyncio.sleep(amount + flood_wait_jitter(amount))
                 except BaseException:
                     await _drop_prefetch()
                     raise
@@ -2620,7 +2626,7 @@ class Client(Methods):
                                                     '[%s] Waiting for %s seconds before continuing (required by "upload.GetCdnFile")',
                                                     self.name, amount,
                                                 )
-                                                await asyncio.sleep(amount)
+                                                await asyncio.sleep(amount + flood_wait_jitter(amount))
                                                 continue
 
                                             if isinstance(r2, raw.types.upload.CdnFileReuploadNeeded):

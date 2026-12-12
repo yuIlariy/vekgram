@@ -319,3 +319,25 @@ Gotchas
   useful for comparison and slower in every measurement taken.
 - Read-ahead is a shared budget, so an abandoned ``stream_media`` that never returns its
   chunks bleeds it away for everybody. Let the generator close — do not abandon it mid-file.
+
+Staying under the radar
+-----------------------
+
+Rate limiting is one half of the job; the other half is not *looking* rate-limited.
+Every paced wait in vekgram carries a small random tail instead of firing at exact
+intervals — a bot that ticks like a metronome is easy to fingerprint, a human client
+isn't:
+
+- pacer and rate-limiter waits (`TokenBucket.acquire`) get **+0–15 %** jitter — only
+  ever *added*, so the configured rate ceiling is never exceeded and floods are never
+  made worse;
+- ``FLOOD_WAIT`` sleeps on transfers and uploads are the **server-asked amount plus a
+  random tail** (never shorter — a retry never fires early), which also spreads a herd
+  of flooded workers over a short window instead of re-firing in lockstep;
+- session keepalive pings drift **±20 %** around their interval, and the updates
+  watchdog interval drifts **±10 %** — neither ticks at exact marks.
+
+Connection stability rides on the same gates: staggered, jittered session-start retries,
+per-DC coordination of transient 5xx backoffs, clock resync on ``msg_id`` notifications,
+and resend-only-on-resendable-codes handling, so a brief server hiccup backs off that DC
+without stampeding it — and without touching any other DC.
