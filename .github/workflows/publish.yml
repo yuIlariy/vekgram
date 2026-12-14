@@ -43,8 +43,16 @@ jobs:
       - name: Build package
         run: uv build
 
-      - name: Publish to PyPI
-        run: uv publish dist/*
+      # pypa/gh-action-pypi-publish is required for PEP 740 provenance: with
+      # id-token: write (set at the top of this file) it exchanges the GitHub
+      # OIDC token for a PyPI trusted-publishing token AND uploads a Sigstore
+      # attestation bundle, so PyPI shows "Provenance" instead of "No
+      # provenance found". A bare uv-CLI publish authenticates via OIDC too,
+      # but emits no attestation bundle - that is why older releases show none.
+      - name: Publish to PyPI (OIDC trusted publishing + PEP 740 provenance)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
 
       - name: Create GitHub release with dist assets
         uses: softprops/action-gh-release@v3
