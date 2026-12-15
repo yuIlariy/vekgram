@@ -40,7 +40,7 @@ app.run()
 - **Up-to-Date** — Bot API 10.5 (November 22, 2026) and the latest TL layer: Gifts, Stories, Topics, Business Accounts, Giveaways, bot settings, widgets, rich messages.
 - **Async Natively** — Fully `async`/`await` throughout. Also usable synchronously via `app.run()` for convenience.
 - **Type-hinted** — Every type and method is annotated for excellent editor support.
-- **Fast** — Boosted by [WarpCrypto](https://github.com/rjriajul/WarpCrypto), a high-performance cryptography library written in Rust. `warpcrypto` is a core dependency, so it is always installed with vekgram. Install `vekgram[swift]` to additionally use [SwiftCrypto](https://github.com/yuIlariy/swiftcrypto), the Rust crypto backend vekgram prefers when it is present.
+- **Fast** — Boosted by a high-performance cryptography library written in Rust. `vekgram[fast]` uses [WarpCrypto](https://github.com/rjriajul/WarpCrypto) (`warpcrypto`, a core dependency, so it is always installed); `vekgram[swift]` uses [SwiftCrypto](https://github.com/yuIlariy/swiftcrypto) instead.
 - **Powerful** — Full access to Telegram's API for any official client action and more.
 - **Tuned for bots that move files** — priority download queue (small files jump ahead), split upload/download concurrency budgets, staggered flood-wait retries, slower keepalives on media sessions, and a default rate limiter for bots. All tunable via `VEKGRAM_*` environment variables (see [performance docs](https://vekgram.com/features/performance/)).
 
@@ -88,7 +88,7 @@ Requires Python 3.10+. `vekgram[fast]` additionally pulls in [uvloop](https://gi
 pip install "vekgram[fast]"
 ```
 
-To run on the SwiftCrypto backend instead, install the `swift` extra — vekgram picks `swiftcrypto` automatically when it is installed and falls back to `warpcrypto` otherwise:
+To run on the SwiftCrypto backend instead, install the `swift` extra — with `vekgram[swift]`, vekgram uses `swiftcrypto`; with `vekgram[fast]` (or a plain install), it uses `warpcrypto`:
 
 ```bash
 pip install "vekgram[swift]"

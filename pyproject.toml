@@ -74,8 +74,8 @@ fast = [
     "uvloop<=0.23.0; (sys_platform == 'darwin' or sys_platform == 'linux') and platform_python_implementation == 'CPython'",
 ]
 swift = [
-    # swiftcrypto is the preferred crypto backend: when installed, vekgram uses it
-    # automatically and falls back to the always-present warpcrypto otherwise
+    # vekgram[swift] runs on the swiftcrypto backend; vekgram[fast] runs on
+    # warpcrypto (a core dependency, always installed)
     "swiftcrypto>=1.0.0",
 ]
 mongo = [
