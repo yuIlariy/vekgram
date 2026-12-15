@@ -19,10 +19,10 @@
 from typing import Optional
 import logging
 
-import warpcrypto
+from pyrogram.crypto.backend import BACKEND, warpcrypto
 
 log = logging.getLogger(__name__)
-log.info("Using WarpCrypto")
+log.info("Using %s", BACKEND)
 
 
 def ige256_encrypt(data: bytes, key: bytes, iv: bytes) -> bytes:

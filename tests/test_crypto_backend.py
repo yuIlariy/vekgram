@@ -1,0 +1,38 @@
+import pyrogram.crypto.aes as aes
+import pyrogram.crypto.backend as backend
+import pyrogram.crypto.mtproto as mtproto
+import pyrogram.session.session as session_mod
+
+
+def test_backend_prefers_swiftcrypto_when_installed():
+    try:
+        import swiftcrypto
+    except ImportError:
+        import warpcrypto
+
+        assert backend.BACKEND == "warpcrypto"
+        assert backend.warpcrypto is warpcrypto
+    else:
+        assert backend.BACKEND == "swiftcrypto"
+        assert backend.warpcrypto is swiftcrypto
+
+
+def test_all_crypto_call_sites_use_the_selected_backend():
+    assert aes.warpcrypto is backend.warpcrypto
+    assert mtproto.warpcrypto is backend.warpcrypto
+    assert mtproto.kdf is backend.warpcrypto.kdf
+    assert session_mod.warpcrypto is backend.warpcrypto
+
+
+def test_swift_extra_bundles_swiftcrypto():
+    # plain text, not tomllib: the suite also runs on 3.10
+    import re
+
+    text = open("pyproject.toml", encoding="utf-8").read()
+    swift_block = re.search(r'^swift = \[(.*?)^\]', text, re.M | re.S).group(1)
+
+    assert '"swiftcrypto' in swift_block
+    fast_block = re.search(r'^fast = \[(.*?)^\]', text, re.M | re.S).group(1)
+    assert '"warpcrypto' in fast_block, "vekgram[fast] must keep bundling warpcrypto"
+    deps = re.search(r'^dependencies = \[(.*?)^\]', text, re.M | re.S).group(1)
+    assert '"warpcrypto' in deps, "warpcrypto must stay a core dependency"

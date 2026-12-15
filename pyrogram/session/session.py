@@ -28,7 +28,7 @@ from hashlib import sha1
 from io import BytesIO
 from typing import Optional
 
-import warpcrypto
+from pyrogram.crypto.backend import warpcrypto
 
 import pyrogram
 from pyrogram import utils

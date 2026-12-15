@@ -18,8 +18,9 @@
 
 from io import BytesIO
 
-import warpcrypto
-from warpcrypto import kdf
+from pyrogram.crypto.backend import warpcrypto
+
+kdf = warpcrypto.kdf
 
 from pyrogram.errors import SecurityCheckMismatch
 from pyrogram.raw.core import Message
