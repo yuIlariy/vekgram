@@ -24,7 +24,7 @@ def test_all_crypto_call_sites_use_the_selected_backend():
     assert session_mod.warpcrypto is backend.warpcrypto
 
 
-def test_swift_extra_bundles_swiftcrypto():
+def test_swift_extra_bundles_swiftcrypto_and_uvloop():
     # plain text, not tomllib: the suite also runs on 3.10
     import re
 
@@ -32,7 +32,9 @@ def test_swift_extra_bundles_swiftcrypto():
     swift_block = re.search(r'^swift = \[(.*?)^\]', text, re.M | re.S).group(1)
 
     assert '"swiftcrypto' in swift_block
+    assert '"uvloop' in swift_block, "vekgram[swift] must bundle uvloop like vekgram[fast]"
     fast_block = re.search(r'^fast = \[(.*?)^\]', text, re.M | re.S).group(1)
     assert '"warpcrypto' in fast_block, "vekgram[fast] must keep bundling warpcrypto"
+    assert '"uvloop' in fast_block
     deps = re.search(r'^dependencies = \[(.*?)^\]', text, re.M | re.S).group(1)
     assert '"warpcrypto' in deps, "warpcrypto must stay a core dependency"

@@ -1512,6 +1512,7 @@ redis = [
 ]
 swift = [
     { name = "swiftcrypto" },
+    { name = "uvloop", marker = "platform_python_implementation == 'CPython' and (sys_platform == 'darwin' or sys_platform == 'linux')" },
 ]
 
 [package.metadata]
@@ -1535,6 +1536,7 @@ requires-dist = [
     { name = "swiftcrypto", marker = "extra == 'swift'", specifier = ">=1.0.0" },
     { name = "twine", marker = "extra == 'dev'", specifier = ">=5" },
     { name = "uvloop", marker = "platform_python_implementation == 'CPython' and ((sys_platform == 'darwin' and extra == 'fast') or (sys_platform == 'linux' and extra == 'fast'))", specifier = "<=0.23.0" },
+    { name = "uvloop", marker = "platform_python_implementation == 'CPython' and ((sys_platform == 'darwin' and extra == 'swift') or (sys_platform == 'linux' and extra == 'swift'))", specifier = "<=0.23.0" },
     { name = "warpcrypto", specifier = ">=2.0.8" },
     { name = "warpcrypto", marker = "extra == 'fast'", specifier = ">=2.0.8" },
 ]

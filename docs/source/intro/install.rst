@@ -46,6 +46,11 @@ If a version number prints, you are done.
 
 .. note::
 
+    ``pip install "vekgram[swift]"`` is the mirror image: it installs **both uvloop and
+    swiftcrypto** (the Rust crypto backend vekgram then uses instead of ``warpcrypto``).
+
+.. note::
+
     vekgram provides the ``pyrogram`` module, so it must not share an environment
     with another distribution that also provides it — the two would shadow each
     other. If such a distribution is already installed, uninstall it first
