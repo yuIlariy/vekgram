@@ -35,11 +35,10 @@ Installation
 
     $ pip install -U vekgram[fast]
 
-That extra pulls in uvloop on Linux and macOS — and because ``warpcrypto`` is a core
-dependency, ``vekgram[fast]`` automatically installs **both uvloop and warpcrypto**.
-``vekgram[swift]`` is the same bundle with the crypto backend swapped: **uvloop +
-swiftcrypto**, and vekgram then uses ``swiftcrypto`` instead of ``warpcrypto``.
-Installing uvloop directly works too:
+That extra pulls in uvloop on Linux and macOS — together with **warpcrypto**, the crypto
+backend ``vekgram[fast]`` uses. ``vekgram[swift]`` is the same bundle with the backend
+swapped: **uvloop + swiftcrypto**, and vekgram then uses ``swiftcrypto``. Each extra
+installs only its own backend. Installing uvloop directly works too:
 
 .. code-block:: bash
 

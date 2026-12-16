@@ -520,4 +520,4 @@ def test_fast_extra_bundles_warpcrypto_and_uvloop():
     assert '"warpcrypto' in fast_block
     assert '"uvloop' in fast_block
     deps = re.search(r'^dependencies = \[(.*?)^\]', text, re.M | re.S).group(1)
-    assert '"warpcrypto' in deps, "warpcrypto must stay a core dependency"
+    assert '"warpcrypto' not in deps, "warpcrypto must not be core: vekgram[swift] would install it too"

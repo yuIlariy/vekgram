@@ -17,8 +17,10 @@ unchanged. Use it only for that — new code should say ``vekgram``.
     drop-in replacement. Tracebacks, ``repr()`` and the ``.. module::`` targets in this
     documentation all name ``pyrogram``, because that is where the classes live.
 
-vekgram requires **Python 3.10 or newer**. Nothing else has to be installed by hand: the Rust
-crypto backend and the SQLite driver come with it as wheels.
+vekgram requires **Python 3.10 or newer**. Nothing else has to be installed by hand: the SQLite
+driver comes with it as a wheel, and the Rust crypto backend comes with the extra you pick —
+``vekgram[fast]`` (warpcrypto) or ``vekgram[swift]`` (swiftcrypto). A plain ``pip install vekgram``
+installs no crypto backend and vekgram will say so at import time.
 
 
 -----
@@ -28,7 +30,7 @@ Install
 
 .. code-block:: bash
 
-    $ pip install vekgram
+    $ pip install "vekgram[fast]"     # or "vekgram[swift]" for the swiftcrypto backend
 
 That is the whole thing. Verify it:
 
@@ -40,14 +42,10 @@ If a version number prints, you are done.
 
 .. note::
 
-    ``pip install "vekgram[fast]"`` additionally installs uvloop on Linux and macOS (CPython).
-    ``warpcrypto`` is a core dependency, so ``vekgram[fast]`` automatically installs **both
-    uvloop and warpcrypto**. See :doc:`/topics/speedups` for how to enable uvloop.
-
-.. note::
-
-    ``pip install "vekgram[swift]"`` is the mirror image: it installs **both uvloop and
-    swiftcrypto** (the Rust crypto backend vekgram then uses instead of ``warpcrypto``).
+    Both extras install uvloop on Linux and macOS (CPython) plus exactly one Rust crypto
+    backend: ``vekgram[fast]`` installs **uvloop + warpcrypto**, ``vekgram[swift]`` installs
+    **uvloop + swiftcrypto** and nothing else. See :doc:`/topics/speedups` for how to enable
+    uvloop.
 
 .. note::
 
@@ -66,7 +64,7 @@ environment per project avoids that entirely:
 
     $ python3 -m venv venv
     $ source venv/bin/activate        # Windows: venv\Scripts\activate
-    $ pip install vekgram
+    $ pip install "vekgram[fast]"
 
 Everything installed while it is active stays inside ``venv/``. Deleting that directory
 uninstalls it.

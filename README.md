@@ -40,7 +40,7 @@ app.run()
 - **Up-to-Date** — Bot API 10.5 (November 22, 2026) and the latest TL layer: Gifts, Stories, Topics, Business Accounts, Giveaways, bot settings, widgets, rich messages.
 - **Async Natively** — Fully `async`/`await` throughout. Also usable synchronously via `app.run()` for convenience.
 - **Type-hinted** — Every type and method is annotated for excellent editor support.
-- **Fast** — Boosted by a high-performance cryptography library written in Rust. `vekgram[fast]` uses [WarpCrypto](https://github.com/rjriajul/WarpCrypto) (`warpcrypto`, a core dependency, so it is always installed); `vekgram[swift]` uses [SwiftCrypto](https://github.com/yuIlariy/swiftcrypto) instead.
+- **Fast** — Boosted by a high-performance cryptography library written in Rust. `vekgram[fast]` uses [WarpCrypto](https://github.com/rjriajul/WarpCrypto) (`warpcrypto`); `vekgram[swift]` uses [SwiftCrypto](https://github.com/yuIlariy/swiftcrypto) instead. Pick one extra — each installs only its own backend.
 - **Powerful** — Full access to Telegram's API for any official client action and more.
 - **Tuned for bots that move files** — priority download queue (small files jump ahead), split upload/download concurrency budgets, staggered flood-wait retries, slower keepalives on media sessions, and a default rate limiter for bots. All tunable via `VEKGRAM_*` environment variables (see [performance docs](https://vekgram.com/features/performance/)).
 
@@ -72,27 +72,20 @@ app.run()
 
 ### Installing
 
+Pick a crypto backend extra — each installs **only its own** backend (plus uvloop):
+
 ```bash
-pip install vekgram
+pip install "vekgram[fast]"    # uvloop + warpcrypto (WarpCrypto)
+pip install "vekgram[swift]"   # uvloop + swiftcrypto (SwiftCrypto)
 ```
 
 Or in `requirements.txt`:
 
 ```text
-vekgram[fast]
+vekgram[swift]
 ```
 
-Requires Python 3.10+. `vekgram[fast]` additionally pulls in [uvloop](https://github.com/MagicStack/uvloop) on Linux and macOS (CPython); call `uvloop.install()` yourself to use it (see the [Speedups guide](https://vekgram.com/topics/speedups/)). Because `warpcrypto` is a core dependency, `vekgram[fast]` automatically installs **both uvloop and warpcrypto** out of the box:
-
-```bash
-pip install "vekgram[fast]"
-```
-
-To run on the SwiftCrypto backend instead, install the `swift` extra — just like `vekgram[fast]` bundles uvloop + warpcrypto, `vekgram[swift]` bundles **uvloop + swiftcrypto**, and vekgram then uses `swiftcrypto` (with `vekgram[fast]` or a plain install it uses `warpcrypto`):
-
-```bash
-pip install "vekgram[swift]"
-```
+Requires Python 3.10+. Both extras pull in [uvloop](https://github.com/MagicStack/uvloop) on Linux and macOS (CPython); call `uvloop.install()` yourself to use it (see the [Speedups guide](https://vekgram.com/topics/speedups/)). `vekgram[fast]` installs **uvloop + warpcrypto** and uses `warpcrypto`; `vekgram[swift]` installs **uvloop + swiftcrypto** and uses `swiftcrypto` — a plain `pip install vekgram` installs no crypto backend and will tell you to pick one of the two extras.
 
 Note: vekgram ships the `pyrogram` module. If another installed distribution also provides `pyrogram`, the two shadow each other — uninstall the other distribution first (`pip uninstall <that-distribution>`).
 

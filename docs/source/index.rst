@@ -16,9 +16,8 @@
 .. code-block:: bash
     :class: vg-install
 
-    pip install -U vekgram           # core — warpcrypto (Rust) is always included
-    pip install -U "vekgram[fast]"   # + uvloop on Linux/macOS
-    pip install -U "vekgram[swift]"  # + uvloop, crypto backend: swiftcrypto
+    pip install -U "vekgram[fast]"   # uvloop + warpcrypto (Rust) on Linux/macOS
+    pip install -U "vekgram[swift]"  # uvloop + swiftcrypto (Rust) on Linux/macOS
 
 .. code-block:: python
     :class: vg-hero-code

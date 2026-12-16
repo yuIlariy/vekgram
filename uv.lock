@@ -1475,7 +1475,6 @@ source = { editable = "." }
 dependencies = [
     { name = "aiosqlite" },
     { name = "python-socks", extra = ["asyncio"] },
-    { name = "warpcrypto" },
 ]
 
 [package.optional-dependencies]
@@ -1537,7 +1536,6 @@ requires-dist = [
     { name = "twine", marker = "extra == 'dev'", specifier = ">=5" },
     { name = "uvloop", marker = "platform_python_implementation == 'CPython' and ((sys_platform == 'darwin' and extra == 'fast') or (sys_platform == 'linux' and extra == 'fast'))", specifier = "<=0.23.0" },
     { name = "uvloop", marker = "platform_python_implementation == 'CPython' and ((sys_platform == 'darwin' and extra == 'swift') or (sys_platform == 'linux' and extra == 'swift'))", specifier = "<=0.23.0" },
-    { name = "warpcrypto", specifier = ">=2.0.8" },
     { name = "warpcrypto", marker = "extra == 'fast'", specifier = ">=2.0.8" },
 ]
 provides-extras = ["botapi", "dev", "docs", "fast", "mongo", "redis", "swift"]

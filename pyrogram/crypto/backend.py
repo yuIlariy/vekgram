@@ -21,6 +21,12 @@ try:
 
     BACKEND = "swiftcrypto"
 except ImportError:
-    import warpcrypto
+    try:
+        import warpcrypto
 
-    BACKEND = "warpcrypto"
+        BACKEND = "warpcrypto"
+    except ImportError:
+        raise ImportError(
+            "vekgram needs a cryptography backend: install 'vekgram[swift]' "
+            "(swiftcrypto) or 'vekgram[fast]' (warpcrypto)"
+        )

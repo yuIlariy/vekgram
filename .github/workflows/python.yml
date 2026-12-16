@@ -25,7 +25,7 @@ jobs:
         run: pip install uv
 
       - name: Sync dependencies
-        run: uv sync --frozen --extra dev
+        run: uv sync --frozen --extra dev --extra fast
 
       - name: Generate API
         run: |
@@ -52,7 +52,7 @@ jobs:
         run: pip install uv
 
       - name: Sync dependencies
-        run: uv sync --frozen --extra dev
+        run: uv sync --frozen --extra dev --extra swift
 
       - name: Run benchmark gate
         run: uv run pytest tests/benchmarks/test_bench_gate.py --no-header -q

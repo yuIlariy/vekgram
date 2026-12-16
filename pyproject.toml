@@ -37,7 +37,7 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: Software Development :: Libraries :: Application Frameworks",
 ]
-dependencies = ["python-socks[asyncio]>=2.4.0", "warpcrypto>=2.0.8", "aiosqlite>=0.20.0"]
+dependencies = ["python-socks[asyncio]>=2.4.0", "aiosqlite>=0.20.0"]
 license = "LGPL-3.0-or-later"
 license-files = ["COPYING", "COPYING.lesser"]
 keywords = [
@@ -68,14 +68,14 @@ dev = [
     "poethepoet>=0.32",
 ]
 fast = [
-    # warpcrypto is a core dependency and always installed; it is listed here as
-    # well so `vekgram[fast]` visibly bundles uvloop + warpcrypto on PyPI
+    # vekgram[fast] = warpcrypto (Rust crypto backend) + uvloop on Linux/macOS;
+    # warpcrypto is NOT a core dependency, so this extra installs only warpcrypto
     "warpcrypto>=2.0.8",
     "uvloop<=0.23.0; (sys_platform == 'darwin' or sys_platform == 'linux') and platform_python_implementation == 'CPython'",
 ]
 swift = [
-    # vekgram[swift] runs on the swiftcrypto backend and bundles uvloop,
-    # exactly like vekgram[fast] bundles warpcrypto + uvloop
+    # vekgram[swift] = swiftcrypto (Rust crypto backend) + uvloop, exactly like
+    # vekgram[fast] bundles warpcrypto + uvloop — and no warpcrypto is pulled in
     "swiftcrypto>=1.1.1",
     "uvloop<=0.23.0; (sys_platform == 'darwin' or sys_platform == 'linux') and platform_python_implementation == 'CPython'",
 ]

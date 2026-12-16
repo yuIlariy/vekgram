@@ -12,9 +12,9 @@ codebase runs unchanged whether it says ``from pyrogram import ...``,
     $ pip install "vekgram[fast]"
 
 ``vekgram[fast]`` installs both speed extras — ``uvloop`` (Linux/macOS, CPython)
-and ``warpcrypto`` (Rust crypto; also a core dependency of plain ``vekgram``) —
-out of the box. ``vekgram[swift]`` installs the same bundle with ``swiftcrypto``
-instead of ``warpcrypto``. See :doc:`/topics/speedups`.
+and ``warpcrypto`` (Rust crypto) — out of the box, and only those.
+``vekgram[swift]`` installs the same bundle with ``swiftcrypto`` instead of
+``warpcrypto``. See :doc:`/topics/speedups`.
 
 .. code-block:: python
 
