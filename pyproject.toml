@@ -76,7 +76,7 @@ fast = [
 swift = [
     # vekgram[swift] runs on the swiftcrypto backend and bundles uvloop,
     # exactly like vekgram[fast] bundles warpcrypto + uvloop
-    "swiftcrypto>=1.0.0",
+    "swiftcrypto>=1.1.1",
     "uvloop<=0.23.0; (sys_platform == 'darwin' or sys_platform == 'linux') and platform_python_implementation == 'CPython'",
 ]
 mongo = [
