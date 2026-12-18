@@ -71,13 +71,13 @@ fast = [
     # vekgram[fast] = warpcrypto (Rust crypto backend) + uvloop on Linux/macOS;
     # warpcrypto is NOT a core dependency, so this extra installs only warpcrypto
     "warpcrypto>=2.0.8",
-    "uvloop<=0.23.0; (sys_platform == 'darwin' or sys_platform == 'linux') and platform_python_implementation == 'CPython'",
+    "uvloop<=0.24.0; (sys_platform == 'darwin' or sys_platform == 'linux') and platform_python_implementation == 'CPython'",
 ]
 swift = [
     # vekgram[swift] = swiftcrypto (Rust crypto backend) + uvloop, exactly like
     # vekgram[fast] bundles warpcrypto + uvloop — and no warpcrypto is pulled in
     "swiftcrypto>=1.1.1",
-    "uvloop<=0.23.0; (sys_platform == 'darwin' or sys_platform == 'linux') and platform_python_implementation == 'CPython'",
+    "uvloop<=0.24.0; (sys_platform == 'darwin' or sys_platform == 'linux') and platform_python_implementation == 'CPython'",
 ]
 mongo = [
     "motor>=3.5",
