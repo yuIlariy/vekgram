@@ -19,6 +19,7 @@
 from typing import Union
 
 import pyrogram
+from pyrogram import utils
 from pyrogram import raw
 
 
@@ -57,10 +58,10 @@ class GetChatMembersCount:
             )
 
             return r.chats[0].participants_count
-        elif isinstance(peer, raw.types.InputPeerChannel):
+        elif isinstance(peer, (raw.types.InputPeerChannel, raw.types.InputPeerChannelFromMessage)):
             r = await self.invoke(
                 raw.functions.channels.GetFullChannel(
-                    channel=peer
+                    channel=utils.input_peer_to_input_channel(peer)
                 )
             )
 

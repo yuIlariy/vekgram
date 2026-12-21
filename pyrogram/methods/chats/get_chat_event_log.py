@@ -19,6 +19,7 @@
 from typing import Union, List, AsyncGenerator, Optional
 
 import pyrogram
+from pyrogram import utils
 from pyrogram import raw
 from pyrogram import types
 
@@ -30,7 +31,7 @@ class GetChatEventLog:
         query: str = "",
         offset_id: int = 0,
         limit: int = 0,
-        filters: Optional["types.ChatEventFilter"] = None,
+        filters: Optional["types.ChatEventLogFilters"] = None,
         user_ids: Optional[List[Union[int, str]]] = None
     ) -> Optional[AsyncGenerator["types.ChatEvent", None]]:
         """Get the actions taken by chat members and administrators in the last 48h.
@@ -56,7 +57,7 @@ class GetChatEventLog:
                 Maximum amount of events to be returned.
                 By default, all events will be returned.
 
-            filters (:obj:`~pyrogram.types.ChatEventFilter`, *optional*):
+            filters (:obj:`~pyrogram.types.ChatEventLogFilters`, *optional*):
                 The types of events to return.
                 By default, all types will be returned.
 
@@ -80,16 +81,16 @@ class GetChatEventLog:
         while True:
             r: raw.base.channels.AdminLogResults = await self.invoke(
                 raw.functions.channels.GetAdminLog(
-                    channel=await self.resolve_peer(chat_id),
+                    channel=utils.input_peer_to_input_channel(await self.resolve_peer(chat_id)),
                     q=query,
                     min_id=0,
                     max_id=offset_id,
                     limit=limit,
                     events_filter=filters.write() if filters else None,
                     admins=(
-                        [await self.resolve_peer(i) for i in user_ids]
-                        if user_ids is not None
-                        else user_ids
+                        [utils.input_peer_to_input_user(await self.resolve_peer(i)) for i in user_ids]
+                        if user_ids
+                        else None
                     )
                 )
             )

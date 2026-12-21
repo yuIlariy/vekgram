@@ -19,6 +19,7 @@
 from typing import Union, List
 
 import pyrogram
+from pyrogram import utils
 from pyrogram import raw
 from pyrogram import types
 
@@ -58,7 +59,7 @@ class GetCommonChats:
 
         peer = await self.resolve_peer(user_id)
 
-        if isinstance(peer, raw.types.InputPeerUser):
+        if isinstance(peer, (raw.types.InputPeerUser, raw.types.InputPeerUserFromMessage)):
             total = limit or (1 << 31) - 1
             chats = types.List()
             max_id = 0
@@ -68,7 +69,7 @@ class GetCommonChats:
 
                 r = await self.invoke(
                     raw.functions.messages.GetCommonChats(
-                        user_id=peer,
+                        user_id=utils.input_peer_to_input_user(peer),
                         max_id=max_id,
                         limit=batch,
                     )

@@ -19,6 +19,7 @@
 from typing import Union
 
 import pyrogram
+from pyrogram import utils
 from pyrogram import raw
 
 
@@ -65,10 +66,10 @@ class SetChatTitle:
                     title=title
                 )
             )
-        elif isinstance(peer, raw.types.InputPeerChannel):
+        elif isinstance(peer, (raw.types.InputPeerChannel, raw.types.InputPeerChannelFromMessage)):
             await self.invoke(
                 raw.functions.channels.EditTitle(
-                    channel=peer,
+                    channel=utils.input_peer_to_input_channel(peer),
                     title=title
                 )
             )

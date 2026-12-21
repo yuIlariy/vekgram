@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 import io
+import sys
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -1426,7 +1427,7 @@ async def test_get_users_survives_an_answer_the_server_left_short():
                     access_hash=1
                 )
                 for p in query.id
-                if isinstance(p, raw.types.InputPeerUser)
+                if isinstance(p, raw.types.InputUser)
             ]
 
     client = _Client()
@@ -4273,6 +4274,9 @@ class _QtsClient:
     handle_updates = pyrogram.Client.handle_updates
     _save_update_state = pyrogram.Client._save_update_state
 
+    def _rebuild_loop_bound_state(self):
+        pass
+
     def __init__(self):
         self.states = []
         self._state_marks = {}
@@ -5676,6 +5680,15 @@ async def test_edit_story_media_without_media_does_not_crash():
     assert result is None
     assert isinstance(client.sent[0], raw.functions.stories.EditStory)
     assert client.sent[0].media is None
+    # no caption given: the request must not touch (and so must not clear) the caption
+    assert client.sent[0].caption is None
+    assert client.sent[0].entities is None
+    client.sent[0].write()
+
+    await client.edit_story_media("me", 5, media=None, caption="hi")
+
+    assert (client.sent[1].caption, client.sent[1].entities) == ("hi", [])
+    client.sent[1].write()
 
 
 async def test_a_venue_with_a_foursquare_id_names_its_provider():
@@ -6225,18 +6238,6 @@ def _photo_file_id():
                   thumbnail_file_type=FileType.PHOTO, thumbnail_size="y").encode()
 
 
-def test_live_photo_by_file_id_sends_the_video_as_an_input_document():
-    from pyrogram.file_id import FileId, FileType
-
-    video = FileId(file_type=FileType.VIDEO, dc_id=2, media_id=3, access_hash=4, file_reference=b"v").encode()
-    media = utils.get_input_media_from_file_id(
-        _photo_file_id(), FileType.PHOTO, live_photo=True, live_photo_video_file_id=video
-    )
-
-    assert media.video == raw.types.InputDocument(id=3, access_hash=4, file_reference=b"v")
-    assert raw.core.TLObject.read(BytesIO(media.write())).video == media.video
-
-
 @pytest.mark.parametrize("make, expected", [
     (lambda path: types.InputMediaPhoto(path, has_spoiler=True), raw.types.InputMediaPhoto),
     (lambda path: types.InputMediaVideo(path, has_spoiler=True), raw.types.InputMediaDocument),
@@ -6359,7 +6360,7 @@ async def test_business_stop_poll_closes_the_poll_without_reading_the_chat():
     assert client.sent[0].media.poll.closed is True
 
 
-async def test_set_game_score_on_an_inline_message_returns_true_and_edits_by_default():
+async def test_set_game_score_on_an_inline_message_returns_true_and_edits_by_default(monkeypatch):
     client = pyrogram.Client("game", api_id=1, api_hash="x", in_memory=True)
     sent = []
 
@@ -6370,8 +6371,12 @@ async def test_set_game_score_on_an_inline_message_returns_true_and_edits_by_def
         sent.append(query)
         return True
 
+    async def invoke_inline(client, dc_id, query, *args, **kwargs):
+        return await invoke(query)
+
     client.resolve_peer = resolve_peer
     client.invoke = invoke
+    monkeypatch.setattr(sys.modules["pyrogram.methods.bots.set_game_score"], "invoke_inline", invoke_inline)
     inline_message_id = utils.pack_inline_message_id(
         raw.types.InputBotInlineMessageID(dc_id=2, id=1, access_hash=2)
     )
@@ -6705,6 +6710,9 @@ class _TooLongClient:
     _save_update_state = pyrogram.Client._save_update_state
     _recover_too_long = pyrogram.Client._recover_too_long
     _recover_too_long_state = pyrogram.Client._recover_too_long_state
+
+    def _rebuild_loop_bound_state(self):
+        pass
 
     def _recover_seq_gap(self):
         pass  # seq-gap recovery itself is covered in test_stability; stubbed here

@@ -19,6 +19,7 @@
 from typing import Union
 
 import pyrogram
+from pyrogram import utils
 from pyrogram import raw
 
 
@@ -57,9 +58,9 @@ class ReadChatHistory:
 
         peer = await self.resolve_peer(chat_id)
 
-        if isinstance(peer, raw.types.InputPeerChannel):
+        if isinstance(peer, (raw.types.InputPeerChannel, raw.types.InputPeerChannelFromMessage)):
             q = raw.functions.channels.ReadHistory(
-                channel=peer,
+                channel=utils.input_peer_to_input_channel(peer),
                 max_id=max_id
             )
         else:

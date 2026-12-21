@@ -19,7 +19,7 @@
 from typing import Union, Optional
 
 import pyrogram
-from pyrogram import raw, types
+from pyrogram import raw, types, utils
 from pyrogram.errors.exceptions.service_unavailable_503 import Timeout as ServiceUnavailableTimeout
 
 
@@ -75,7 +75,7 @@ class GetInlineBotResults:
         try:
             r = await self.invoke(
                 raw.functions.messages.GetInlineBotResults(
-                    bot=await self.resolve_peer(bot),
+                    bot=utils.input_peer_to_input_user(await self.resolve_peer(bot)),
                     peer=raw.types.InputPeerSelf(),
                     query=query,
                     offset=offset,

@@ -229,27 +229,28 @@ class Story(Object, Update):
                 peer_id = client.me.id
                 users.update({peer_id: client.me.raw})
             else:
-                r = await client.invoke(raw.functions.users.GetUsers(id=[raw.types.InputPeerSelf()]))
+                r = await client.invoke(raw.functions.users.GetUsers(id=[raw.types.InputUserSelf()]))
                 peer_id = r[0].id
                 users.update({r[0].id: r[0]})
         elif hasattr(peer, "user_id"):
             peer_id = peer.user_id
 
             if peer_id not in users:
-                r = await client.invoke(raw.functions.users.GetUsers(id=[raw.types.InputPeerSelf(), peer]))
+                r = await client.invoke(raw.functions.users.GetUsers(id=[raw.types.InputUserSelf(), utils.input_peer_to_input_user(peer)]))
                 users.update({i.id: i for i in r})
         elif hasattr(peer, "channel_id"):
             peer_id = peer.channel_id
 
             if peer_id not in chats:
-                r = await client.invoke(raw.functions.channels.GetChannels(id=[peer]))
+                r = await client.invoke(raw.functions.channels.GetChannels(id=[utils.input_peer_to_input_channel(peer)]))
                 chats.update({peer_id: r.chats[0]})
         else:
             raise ValueError(f"Invalid peer type: {type(peer)}")
 
-        from_user = types.User._parse(client, users.get(peer_id, None))
-        sender_chat = types.Chat._parse_channel_chat(client, chats[peer_id]) if not from_user else None
-        chat = sender_chat if not from_user else types.Chat._parse_user_chat(client, users.get(peer_id, None))
+        is_user_peer = not hasattr(peer, "channel_id")
+        from_user = types.User._parse(client, users.get(peer_id, None)) if is_user_peer else None
+        sender_chat = types.Chat._parse_channel_chat(client, chats.get(peer_id, None)) if not is_user_peer else None
+        chat = sender_chat if not is_user_peer else types.Chat._parse_user_chat(client, users.get(peer_id, None))
 
         if isinstance(story, raw.types.StoryItemDeleted):
             return Story(client=client, id=story.id, deleted=True, from_user=from_user, sender_chat=sender_chat, chat=chat)
@@ -372,13 +373,13 @@ class Story(Object, Update):
                         ttl_seconds=media.ttl_seconds,
                         video_cover=media.video_cover,
                         video_start_timestamp=media.video_timestamp,
-                        alternative_videos=getattr(story.media, "alt_documents", []))
+                        alternative_videos=getattr(story.media, "alt_documents", None) or [])
                     media_type = enums.MessageMediaType.VIDEO
             else:
                 media_type = enums.MessageMediaType.UNSUPPORTED
                 media = None
 
-        rules = {type(priv) for priv in story.privacy}
+        rules = {type(priv) for priv in story.privacy or []}
 
         if story.public or raw.types.PrivacyValueAllowAll in rules:
             privacy = enums.StoriesPrivacyRules.PUBLIC
@@ -392,7 +393,7 @@ class Story(Object, Update):
         allowed = []
         disallowed = []
 
-        for priv in story.privacy:
+        for priv in story.privacy or []:
             if isinstance(priv, raw.types.PrivacyValueAllowUsers):
                 allowed += (types.User._parse(client, users.get(user_id, None)) for user_id in priv.users)
             elif isinstance(priv, raw.types.PrivacyValueAllowChatParticipants):
@@ -405,7 +406,7 @@ class Story(Object, Update):
         allowed_users = types.List(u for u in allowed if u) or None
         disallowed_users = types.List(u for u in disallowed if u) or None
 
-        entities = [e for e in (types.MessageEntity._parse(client, entity, {}) for entity in story.entities) if e]
+        entities = [e for e in (types.MessageEntity._parse(client, entity, {}) for entity in story.entities or []) if e]
 
         return Story(
             id=story.id,
