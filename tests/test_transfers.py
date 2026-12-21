@@ -67,8 +67,11 @@ class FakeClient:
     _media_pool = pyrogram.Client._media_pool
 
     def __init__(self, chunks):
+        self.name = "fake"
         self.get_file_semaphore = asyncio.Semaphore(1)
         self._media_pool_demand = {}
+        self._media_pool_users = {}
+        self._transfer_shared = {}
         self.me = SimpleNamespace(is_bot=True, is_premium=False)
         self.transfer_metrics = TransferMetrics()
         self.session = FakeSession(chunks)
@@ -1021,6 +1024,8 @@ def make_client(monkeypatch):
     client = Client.__new__(Client)
     client.media_session_pools = {}
     client._media_pool_demand = {}
+    client._media_pool_users = {}
+    client._transfer_shared = {}
     client._media_sessions_locks = {}
     client._session_creation_gate = asyncio.Semaphore(4)
 
@@ -1690,22 +1695,44 @@ def test_transfer_pacers_match_the_wzgram_shape():
     client_src = (root / "pyrogram" / "client.py").read_text(encoding="utf-8")
     save_src = (root / "pyrogram" / "methods" / "advanced" / "save_file.py").read_text(encoding="utf-8")
 
-    # downloads pace per file, never per account: a shared pacer lets one
-    # DC's floods drag the rate under every other DC's workers (the DC 5/1
-    # slowdown). Direct path: fresh AdaptiveBucket climbing to max(rate, 150);
-    # CDN path: fresh flat TokenBucket at the base rate
-    assert "AdaptiveBucket(\n                    rate=dl_rate, ceiling=max(dl_rate, 150), burst=dl_burst\n                )" in client_src
+    # downloads share ONE pacer per (client, DC) for paced accounts: parallel
+    # transfers on the same DC share the quota (no herd into floods), while
+    # different DCs stay isolated - a pacer shared across DCs would let one
+    # DC's floods drag every other DC's rate down (the DC 5/1 slowdown).
+    # Premium keeps a fresh per-file bucket. CDN path: fresh flat TokenBucket
+    # at the base rate per file
+    assert '("download_pacer", dc_id)' in client_src
+    assert "AdaptiveBucket(\n                        rate=dl_rate, ceiling=max(dl_rate, 150), burst=dl_burst\n                    )" in client_src
     assert "TokenBucket(rate=dl_rate, burst=dl_burst)" in client_src
     assert "transfer_pacer(self" not in client_src  # downloads never call the shared per-account pacer
     assert "transfer_pacer(" not in save_src and "transfer_flood_gate(" not in save_src
-    # uploads also pace per file: fresh AdaptiveBucket climbing to max(rate, 300)
+    # uploads share one pacer per client for paced accounts (uploads go to a
+    # single DC, so no cross-DC coupling): AdaptiveBucket to max(rate, 300);
+    # premium keeps a fresh per-file bucket
+    assert '"upload_pacer"' in save_src
     assert (
         "AdaptiveBucket(\n"
-        "                rate=rate_limit, ceiling=max(rate_limit, 300), burst=PACER_BURST, step=1.0\n"
-        "            )"
+        "                    rate=rate_limit, ceiling=max(rate_limit, 300), burst=PACER_BURST, step=1.0\n"
+        "                )"
     ) in save_src
     assert "_paced = _is_bot or not _is_premium" in client_src
     assert "_paced = is_bot or not is_premium" in save_src
+    # per-worker 5xx: cut the DC pacer, back off 1..30s, jittered, capped per part
+    assert "except (InternalServerError, ServiceUnavailable) as e:" in client_src
+    assert "amount = min(2 ** busy, 30)" in client_src
+    # flood and drop retries rotate to another session of the pool
+    assert "session = pool[(at + flood_retries) % len(pool)]" in client_src
+    assert "session = pool[(at + drops) % len(pool)]" in client_src
+    # one shared in-flight semaphore bounds all paced downloads of the client
+    assert '"download_in_flight"' in client_src
+    # the reaper never touches a pool a transfer is using
+    assert "if self._media_pool_users.get(dc_id):" in client_src
+    # a new paced download leaves pool sessions for the transfers already running
+    assert "pool_size = max(0, pool_size - self._media_pool_demand.get(dc_id, 0))" in client_src
+    # read-ahead: each paced transfer owns slots outside the shared budget and
+    # holds at most a quarter of it
+    assert "OWN_SLOTS = 2" in client_src
+    assert "self.MAX_READ_AHEAD_CHUNKS // 4" in client_src
 
     # transfer floods sleep the plain server-asked amount (wzgram); the gate is
     # warn-once only. A shared-deadline-plus-jitter wait on the transfer path
@@ -1715,7 +1742,7 @@ def test_transfer_pacers_match_the_wzgram_shape():
     assert "_flood_gate.wait(" not in save_src
     # transfer floods sleep the server-asked amount PLUS a small random tail:
     # never less than asked (rate ceiling preserved), but never metronomic
-    assert client_src.count("await asyncio.sleep(amount + flood_wait_jitter(amount))") == 3  # worker + first chunk + CDN
+    assert client_src.count("await asyncio.sleep(amount + flood_wait_jitter(amount))") == 4  # worker flood + 5xx backoff + first chunk + CDN
     assert "await asyncio.sleep(amount)" not in client_src
     assert save_src.count("await asyncio.sleep(delay + flood_wait_jitter(delay))") == 2  # upload flood retries
     assert "_cdn_rate.on_flood()" not in client_src  # flat token bucket has no rate to cut
@@ -1727,6 +1754,50 @@ def test_transfer_pacers_match_the_wzgram_shape():
     assert "random.uniform(0.8, 1.2)" in pathlib.Path(
         __file__).resolve().parents[1].joinpath("pyrogram/session/session.py").read_text(encoding="utf-8")
     assert "UPDATES_WATCHDOG_INTERVAL * random.uniform(0.9, 1.1)" in client_src
+
+
+async def test_a_paused_transfer_leaves_slots_for_the_others():
+    from pyrogram.client import ReadAhead
+
+    budget = asyncio.Semaphore(4)
+    paused = ReadAhead(budget, own=ReadAhead.OWN_SLOTS)
+
+    for _ in range(4 + ReadAhead.OWN_SLOTS):
+        await paused.acquire()
+
+    assert budget.locked(), "the paused stream holds the whole shared budget"
+
+    other = ReadAhead(budget, own=ReadAhead.OWN_SLOTS)
+    await asyncio.wait_for(other.acquire(), timeout=1), "another transfer must still get its own slots"
+
+
+async def test_a_stream_holds_at_most_a_quarter_of_the_shared_budget():
+    from pyrogram.client import ReadAhead
+
+    budget = asyncio.Semaphore(64)
+    stream = ReadAhead(budget, cap=max(ReadAhead.OWN_SLOTS, 64 // 4), own=ReadAhead.OWN_SLOTS)
+
+    for _ in range(16):
+        await stream.acquire()
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(stream.acquire(), timeout=0.2)
+
+    other = ReadAhead(budget, own=ReadAhead.OWN_SLOTS)
+    await asyncio.wait_for(other.acquire(), timeout=1), "a capped stream must leave the rest of the budget alone"
+
+
+async def test_the_reaper_leaves_a_pool_a_transfer_is_using(monkeypatch):
+    client, _ = make_client(monkeypatch)
+    client.media_sessions = {}
+    client.sessions = {}
+    client.session = None
+    sess = MediaPoolFakeSession()
+    client.media_session_pools[2] = [sess]
+    client._media_pool_users[2] = 1  # a transfer holds this pool right now
+
+    assert await client.reap_media_sessions(idle_timeout=0) == 0
+    assert client.media_session_pools[2] == [sess]
 
 
 async def test_media_without_a_name_size_or_mime_type_still_downloads(client):

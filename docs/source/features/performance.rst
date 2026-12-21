@@ -355,3 +355,22 @@ clock is resynced from any ``msg_id`` notification, only resendable bad-message 
 resent, and a per-DC gate coordinates 5xx backoffs so one DC's hiccup never touches another.
 Keepalive pings run every 5 s on the main session (30 s on media/CDN pool sessions) with ±20 %
 drift, so idle connections stay alive without ticking like a metronome.
+
+Parallel transfers and busy datacentres
+---------------------------------------
+
+For bots and non-premium accounts, all downloads on the **same DC share one pacer**
+(per client, per DC) and one shared in-flight semaphore, so N parallel transfers ask
+for the DC's quota once instead of N times and herd into FLOOD_WAITs. Different DCs
+keep separate pacers — a flood on one DC never drags another DC's rate down. Premium
+users stay unpaced, and the CDN path stays a fresh flat bucket per file.
+
+Each paced transfer also owns two read-ahead slots outside the shared 64-chunk budget
+and holds at most a quarter of it, so one paused stream cannot starve the others. A new
+download leaves the pool sessions already demanded by running transfers on that DC,
+and the reaper never reaps a pool a transfer is using.
+
+A chunk that answers **500/503** is retried by its worker with exponential backoff
+(1, 2, 4, … 30 s, jittered, capped at 5 min per part) while cutting that DC's pacer —
+the download slows down and keeps going instead of one bad chunk ending the file.
+Flood and connection-drop retries rotate to another session of the pool.

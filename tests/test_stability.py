@@ -812,6 +812,7 @@ class ReapableClient:
     def __init__(self):
         self.media_session_pools = {}
         self._media_sessions_locks = {}
+        self._media_pool_users = {}
         self.cdn_session_pools = {}
         self._cdn_sessions_locks = {}
         self.media_sessions = {}
@@ -1482,7 +1483,8 @@ async def test_uploads_draw_on_the_shared_budget(tmp_path):
     with open(path, "wb") as handle:
         handle.truncate(size)
 
-    dc = FakeDC(size, step=0.00002)
+    # slow fake DC so the watcher definitely samples while slots are held
+    dc = FakeDC(size, step=0.05)
     client = make_client(dc, "upbudget", pool=dc.pool(4))
     client.me = NS(is_bot=False, is_premium=False)
     await client.storage.open()

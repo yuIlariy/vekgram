@@ -640,3 +640,114 @@ async def test_each_upload_gets_a_fresh_pacer(tmp_path, monkeypatch):
         f"the second upload's pacer must start at the 32 rps bot tier base, not "
         f"inherit the dragged rate; got {rate_at_creation[1]}"
     )
+
+
+class BusyDC(FakeDC):
+    """Answers the first `failures` GetFile calls with 503 ServiceUnavailable."""
+
+    def __init__(self, *args, failures=0, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.failures = failures
+
+    def _answer(self, query):
+        from pyrogram import raw
+        from pyrogram.errors import ServiceUnavailable
+
+        inner = getattr(query, "query", query)
+        if (
+            isinstance(inner, raw.functions.upload.GetFile)
+            and self.failures > 0
+            and inner.offset == 0  # same worker keeps retrying offset 0
+        ):
+            self.failures -= 1
+            raise ServiceUnavailable(rpc_name="upload.GetFile")
+        return super()._answer(query)
+
+
+async def test_a_download_outlasts_a_busy_datacentre(tmp_path, monkeypatch):
+    # a 503 on upload.GetFile must not end the file: the worker cuts the DC
+    # pacer and backs off 1, 2, 4, ... s (jittered) until the DC recovers
+    from pyrogram.errors import ServiceUnavailable  # noqa: F401
+
+    real_sleep = asyncio.sleep
+    waits = []
+
+    async def sleep(delay, *args):
+        waits.append(delay)
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    size = 8 * CHUNK
+    dc = BusyDC(size, step=0.0, failures=4)
+    client = make_client(dc, bot=True)
+
+    await asyncio.wait_for(download_to(client, size, tmp_path / "busy.bin"), timeout=60)
+
+    assert dc.served == 8, "the download must complete despite the 503s"  # served counts chunks
+    big = [w for w in waits if w >= 0.9]
+    assert big, "the 5xx backoff must have slept"
+    # the backoff ladder is 1, 2, 4, ... 30 s (source-pinned); session-level
+    # retries absorb some 503s first, so at worker level we assert at least
+    # one full 1s+ backoff sleep happened and the pacer was cut
+    assert max(big) >= 1.0, waits
+    pacer = client._transfer_shared[("download_pacer", 2)]
+    assert pacer.rate < 24, f"the 5xx must have cut the DC pacer, rate={pacer.rate}"
+
+
+async def test_parallel_downloads_on_one_dc_share_one_pacer(tmp_path):
+    # two concurrent downloads on the SAME DC draw on one shared pacer, so the
+    # pair takes ~chunks/rate, not ~chunks/(2*rate): no herd into floods
+    size = 16 * CHUNK
+    dc = FakeDC(size, step=0.0)
+    client = make_client(dc, bot=True)
+
+    started = time.monotonic()
+    await asyncio.gather(
+        download_to(client, size, tmp_path / "a.bin"),
+        download_to(client, size, tmp_path / "b.bin"),
+    )
+    elapsed = time.monotonic() - started
+
+    rate = 24  # bot DL base rate (VEKGRAM_DL_RATE_BOT) x 1 MiB chunks
+    assert ("download_pacer", 2) in client._transfer_shared
+    # 32 chunks total through one 24 rps pacer: >= 32/24 s, far from 32/48
+    assert elapsed >= 32 / rate - 0.5, (
+        f"two same-DC downloads finished in {elapsed:.2f}s - they did not share "
+        f"the per-DC pacer (expected >= {32 / rate:.2f}s)"
+    )
+
+
+async def test_downloads_on_different_dcs_use_different_pacers(tmp_path):
+    dc2 = FakeDC(8 * CHUNK, step=0.0)
+    dc5 = FakeDC(8 * CHUNK, step=0.0)
+    client = make_client(dc2, bot=True)
+
+    from tests.e2e import document as _doc
+    doc5 = _doc(dc_id=5)
+    pool5 = dc5.pool(3, client)
+    pool2 = dc2.pool(3, client)
+
+    async def get_session(*a, **k):
+        return pool5[0] if (k.get("dc_id") == 5 or (a and a[0] == 5)) else pool2[0]
+
+    async def get_pool(dc_id, n):
+        return pool5 if dc_id == 5 else pool2
+
+    client.get_session = get_session
+    client._get_media_session_pool = get_pool
+
+    async def dl5():
+        with open(tmp_path / "b.bin", "w+b") as handle:
+            handle.truncate(8 * CHUNK)
+            async for _ in client.get_file(doc5, 8 * CHUNK, _write_file=handle):
+                pass
+
+    await asyncio.gather(
+        download_to(client, 8 * CHUNK, tmp_path / "a.bin"),
+        dl5(),
+    )
+
+    assert ("download_pacer", 2) in client._transfer_shared
+    assert ("download_pacer", 5) in client._transfer_shared
+    assert client._transfer_shared[("download_pacer", 2)] is not client._transfer_shared[("download_pacer", 5)]
