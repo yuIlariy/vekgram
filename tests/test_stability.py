@@ -1483,10 +1483,11 @@ async def test_uploads_draw_on_the_shared_budget(tmp_path):
     with open(path, "wb") as handle:
         handle.truncate(size)
 
-    # slow fake DC so the watcher definitely samples while slots are held
+    # slow fake DC so the watcher definitely samples while slots are held;
+    # premium so the upload goes through the shared-only budget path at once
     dc = FakeDC(size, step=0.05)
     client = make_client(dc, "upbudget", pool=dc.pool(4))
-    client.me = NS(is_bot=False, is_premium=False)
+    client.me = NS(is_bot=False, is_premium=True)
     await client.storage.open()
 
     budget = client.read_ahead_slots
@@ -2036,6 +2037,7 @@ class _StateClient:
     _save_update_state = pyrogram.Client._save_update_state
     _recover_seq_gap = pyrogram.Client._recover_seq_gap
     _recover_seq_gap_state = pyrogram.Client._recover_seq_gap_state
+    _rebuild_loop_bound_state = lambda self: None
 
     def __init__(self):
         self.states = []

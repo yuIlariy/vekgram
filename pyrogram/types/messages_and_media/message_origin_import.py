@@ -34,17 +34,18 @@ class MessageOriginImport(MessageOrigin):
         date (:py:obj:`~datetime.datetime`):
             Date the message was sent originally.
 
-        sender_user_name (``str``):
+        sender_user_name (``str``, *optional*):
             Name of the original sender.
     """
     def __init__(
         self,
         *,
+        type: "enums.MessageOriginType" = enums.MessageOriginType.IMPORT,
         date: Optional[datetime] = None,
         sender_user_name: Optional[str] = None
     ):
         super().__init__(
-            type=enums.MessageOriginType.IMPORT,
+            type=type,
             date=date
         )
 

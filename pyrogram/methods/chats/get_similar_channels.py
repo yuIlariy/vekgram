@@ -19,6 +19,7 @@
 from typing import Union, List, Optional
 
 import pyrogram
+from pyrogram import utils
 from pyrogram import raw
 from pyrogram import types
 
@@ -47,10 +48,10 @@ class GetSimilarChannels:
         """
         chat = await self.resolve_peer(chat_id)
 
-        if isinstance(chat, raw.types.InputPeerChannel):
+        if isinstance(chat, (raw.types.InputPeerChannel, raw.types.InputPeerChannelFromMessage)):
             r = await self.invoke(
                 raw.functions.channels.GetChannelRecommendations(
-                    channel=chat
+                    channel=utils.input_peer_to_input_channel(chat)
                 )
             )
 

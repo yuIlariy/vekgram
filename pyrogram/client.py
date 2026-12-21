@@ -41,7 +41,7 @@ from importlib import import_module
 from io import BytesIO, StringIO
 from mimetypes import MimeTypes
 from pathlib import Path
-from typing import Any, AsyncGenerator, Callable, List, Optional, Type, Union
+from typing import Any, AsyncGenerator, BinaryIO, Callable, List, Optional, Type, Union
 
 import pyrogram
 from pyrogram import __license__, __version__, enums, raw, utils
@@ -55,10 +55,12 @@ from pyrogram.errors import (
     Flood,
     FloodPremiumWait,
     FloodWait,
+    IncompleteDownload,
     InternalServerError,
     PersistentTimestampInvalid,
     ServiceUnavailable,
     PersistentTimestampOutdated,
+    RPCError,
     SessionPasswordNeeded,
     Unauthorized,
     VolumeLocNotFound,
@@ -415,6 +417,61 @@ def write_at(fd: int, data: bytes, offset: int) -> None:
             view = view[os.write(fd, view):]
 
 
+def open_download_file(directory: str, path: str, size: int) -> BinaryIO:
+    """Create *directory* and open the temporary download file *path*, pre-sized to *size*.
+
+    Every step is a blocking syscall, so the call is made from an executor and
+    never on the event loop.
+    """
+    os.makedirs(directory, exist_ok=True)
+    file = open(path, "w+b")
+
+    if size > 0:
+        try:
+            file.truncate(size)
+        except BaseException:
+            file.close()
+            os.remove(path)
+            raise
+
+    return file
+
+
+def _remove_quiet(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def discard_download_file(file: BinaryIO, path: str) -> None:
+    """Close and delete the temporary file of a download that did not finish."""
+    file.close()
+    os.remove(path)
+    _remove_quiet(path + ".parts")
+
+
+def finish_download_file(file: BinaryIO, path: str, final_path: str) -> None:
+    """Close the temporary file of a finished download and move it to *final_path*."""
+    file.close()
+    shutil.move(path, final_path)
+    _remove_quiet(path + ".parts")
+
+
+def _open_existing_download_file(path: str, size: int) -> BinaryIO:
+    """Reopen a pre-sized temporary download file to resume it, sized to *size*."""
+    file = open(path, "r+b")
+
+    if size > 0:
+        try:
+            file.truncate(size)
+        except BaseException:
+            file.close()
+            raise
+
+    return file
+
+
 def _write_and_record(fd: int, data: bytes, offset: int, record) -> None:
     """Write a chunk and record its offset as one unit, inside one thread.
 
@@ -463,13 +520,16 @@ _resolved_download_dirs: "dict[str, str]" = {}
 
 
 def resolve_download_dir(directory) -> str:
-    """Absolute path of *directory*, created once and cached per directory string."""
+    """Absolute path of *directory*, cached per directory string.
+
+    The directory itself is created by :func:`open_download_file` off the event
+    loop, together with opening the temp file.
+    """
     # download_media hands in a pathlib.Path (workdir / ...); re.sub needs a str
     directory = os.fspath(directory)
     resolved = _resolved_download_dirs.get(directory)
 
-    if resolved is None or not os.path.isdir(resolved):
-        os.makedirs(directory, exist_ok=True)
+    if resolved is None:
         resolved = os.path.abspath(re.sub("\\\\", "/", directory))
 
         if len(_resolved_download_dirs) >= 1024:
@@ -1086,9 +1146,14 @@ class Client(Methods):
         A lock, event or semaphore binds to the first loop that waits on it and
         refuses every other one, so a client stopped on one ``asyncio.run`` and
         started on the next died with "bound to a different event loop". Called
-        on every connect, on the loop the client is about to run on. The first
-        connect and a reconnect on the same loop keep everything as is: nothing
-        built in ``__init__`` is bound until it is first waited on.
+        on every connect, on the loop the client is about to run on, and on every
+        update batch, so a client started on one loop and used on the next has
+        its updates follow it there: the handler workers, the updates watchdog and
+        the media pool reaper of a started client are dropped on the loop they
+        were started on, without being awaited across loops, and started anew on
+        this one. The first connect and a reconnect or update on the same loop
+        keep everything as is: nothing built in ``__init__`` is bound until it is
+        first waited on.
         """
         loop = asyncio.get_running_loop()
         previous, self._primitives_loop = self._primitives_loop, loop
@@ -1110,6 +1175,62 @@ class Client(Methods):
 
         self.dispatcher._rebuild_loop_bound_state()
         self.listeners._rebuild_loop_bound_state()
+
+        if self.is_initialized:
+            self._move_background_tasks()
+
+    def _move_background_tasks(self) -> None:
+        """Start the watchdog and reaper of a started client on the running loop.
+
+        Whatever ran on the previous loop is cancelled there, or is gone already if
+        ``asyncio.run`` closed it. Gaps opened while nobody read the old connection
+        are recovered here when the client recovers on its own.
+        """
+        for name, worker in (
+            ("updates_watchdog_task", self.updates_watchdog),
+            ("media_pool_reaper_task", self.media_pool_reaper),
+        ):
+            task = getattr(self, name)
+
+            if task is not None and utils.left_on_another_loop(task):
+                setattr(self, name, asyncio.create_task(worker()))
+
+        if not self.no_updates and not self.skip_updates:
+            utils.run_in_background(self._recover_gaps_after_loop_change())
+
+    def _follow_running_loop(self) -> None:
+        """Bring a started client over to the running loop before any request is made on it.
+
+        Its handler workers and background tasks start here, and ``updates.GetState``
+        is sent from here in the background: the main session reconnects on this
+        loop to send it, the same way any request moves it, and the server starts
+        sending updates to the new connection. A client that is not started,
+        already runs on this loop, or runs on a loop that is still running (one
+        kept in another thread and driven with ``run_coroutine_threadsafe``) is
+        left as is.
+        """
+        previous = self._primitives_loop
+
+        if not self.is_initialized or previous is asyncio.get_running_loop():
+            return
+
+        if previous is not None and previous.is_running():
+            return
+
+        self._rebuild_loop_bound_state()
+        utils.run_in_background(self._resume_updates_after_loop_change())
+
+    async def _resume_updates_after_loop_change(self) -> None:
+        try:
+            await self.invoke(raw.functions.updates.GetState())
+        except Exception:
+            log.exception("[%s] Could not resume updates on the new event loop", self.name)
+
+    async def _recover_gaps_after_loop_change(self) -> None:
+        try:
+            await self.recover_gaps()
+        except Exception:
+            log.exception("[%s] Gap recovery on the new event loop failed", self.name)
 
     async def __aenter__(self):
         return await self.start()
@@ -1525,7 +1646,10 @@ class Client(Methods):
 
         self.parse_mode = parse_mode
 
-    async def fetch_peers(self, peers: List[Union[raw.types.User, raw.types.Chat, raw.types.Channel]]) -> bool:
+    async def fetch_peers(
+        self,
+        peers: List[Union[raw.types.User, raw.types.Chat, raw.types.Channel, raw.types.Community]]
+    ) -> bool:
         is_min = False
         parsed_peers = []
         parsed_usernames = []
@@ -1565,6 +1689,13 @@ class Client(Methods):
                 peer_id = utils.get_channel_id(peer.id)
                 access_hash = peer.access_hash
                 peer_type = "channel" if peer.broadcast else "supergroup"
+            elif isinstance(peer, (raw.types.Community, raw.types.CommunityForbidden)):
+                if peer.access_hash is None:
+                    continue
+
+                peer_id = utils.get_channel_id(peer.id)
+                access_hash = peer.access_hash
+                peer_type = "community"
             else:
                 continue
 
@@ -1606,6 +1737,10 @@ class Client(Methods):
         await self.storage.update_state((state_id, pts, qts) + tuple(state[3:]))
 
     async def handle_updates(self, updates):
+        # the session moves itself to the loop it is called on; its updates then
+        # arrive here first and the workers that dispatch them have to follow
+        self._rebuild_loop_bound_state()
+
         # the datetime is what callers read; the watchdog measures a duration and
         # a host clock that steps backwards must not stall it for the step
         self.last_update_time = datetime.now()
@@ -1660,7 +1795,9 @@ class Client(Methods):
                         try:
                             diff = await self.invoke(
                                 raw.functions.updates.GetChannelDifference(
-                                    channel=await self.resolve_peer(utils.get_channel_id(channel_id)),
+                                    channel=utils.input_peer_to_input_channel(
+                                        await self.resolve_peer(utils.get_channel_id(channel_id))
+                                    ),
                                     filter=raw.types.ChannelMessagesFilter(
                                         ranges=[raw.types.MessageRange(
                                             min_id=update.message.id,
@@ -1678,6 +1815,12 @@ class Client(Methods):
                         # recovery re-fetch whatever was missed anyway
                         except (ChannelPrivate, PersistentTimestampOutdated, PersistentTimestampInvalid, Flood, TimeoutError):
                             pass
+                        except (OSError, InternalServerError, ServiceUnavailable, Flood, FloodWait) as e:
+                            # one failed lookup must not drop the rest of the batch
+                            log.warning(
+                                '[%s] Could not fetch the channel difference for %s: %s',
+                                self.name, channel_id, e,
+                            )
                         else:
                             if not isinstance(diff, raw.types.updates.ChannelDifferenceEmpty):
                                 await self.fetch_peers(diff.users)
@@ -1725,6 +1868,11 @@ class Client(Methods):
                 )
             except (Flood, TimeoutError):
                 pass
+            except (RPCError, OSError) as e:
+                # the pts was already saved above, so the batch keeps going and
+                # only this message misses its difference
+                log.warning('[%s] Could not fetch the difference for a short message: %s', self.name, e)
+                return
             else:
                 if diff.new_messages:
                     await self.dispatcher.enqueue_update(
@@ -1987,6 +2135,7 @@ class Client(Methods):
         file_id, directory, file_name, in_memory, file_size, progress, progress_args = packet[:7]
         priority = packet[7] if len(packet) > 7 else 0
 
+        loop = asyncio.get_running_loop()
         resume_offsets = None
         record_fd = None
 
@@ -2009,18 +2158,32 @@ class Client(Methods):
                     except OSError:
                         resume_offsets = set()
 
-                record_fd = os.open(sidecar_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-
             if resume_offsets is not None and os.path.exists(temp_file_path):
-                file = open(temp_file_path, "r+b")
+                # resuming an interrupted attempt: reopen the pre-sized temp file
+                opening = loop.run_in_executor(self.executor, _open_existing_download_file, temp_file_path, file_size)
             else:
                 # a sidecar without its temp file records chunks that are not on
                 # disk: resuming from it would leave holes, so start over instead
                 resume_offsets = None
-                file = open(temp_file_path, "w+b")
+                opening = loop.run_in_executor(
+                    self.executor, open_download_file, directory, temp_file_path, file_size
+                )
+
+            try:
+                file = await asyncio.shield(opening)
+            except asyncio.CancelledError:
+                # the open goes on in its thread; whatever it opens is dropped there
+                def discard_opened(done):
+                    if not done.cancelled() and done.exception() is None:
+                        self.executor.submit(discard_download_file, done.result(), temp_file_path)
+
+                opening.add_done_callback(discard_opened)
+                raise
 
             if file_size > 0:
-                file.truncate(file_size)
+                # the directory exists now (open_download_file created it), so the
+                # sidecar can be opened; it records the offsets already on disk
+                record_fd = os.open(sidecar_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         else:
             temp_file_path = os.path.abspath(re.sub("\\\\", "/", os.path.join(directory, file_name))) + ".temp"
             file = BytesIO()
@@ -2032,16 +2195,25 @@ class Client(Methods):
                 except OSError:
                     pass
 
+        # the temp file is pre-sized, so its length says nothing about what
+        # arrived: on disk get_file counts what it writes, in memory every
+        # chunk is counted here
+        written = [0]
+
         try:
             # closed here and not whenever the generator is collected: a write that
             # fails mid-download would otherwise keep the transfer slot and its
             # read-ahead running past the error
             async with contextlib.aclosing(
-                self.get_file(file_id, file_size, 0, 0, progress, progress_args, priority=priority, _write_file=None if in_memory else file, _resume=resume_offsets, _record=None if in_memory else _record)
+                self.get_file(file_id, file_size, 0, 0, progress, progress_args, priority=priority, _write_file=None if in_memory else file, _resume=resume_offsets, _record=None if in_memory else _record, _written=None if in_memory else written)
             ) as chunks:
                 async for chunk in chunks:
                     if in_memory:
                         file.write(chunk)
+                        written[0] += len(chunk)
+
+            if 0 < file_size and written[0] < file_size:
+                raise IncompleteDownload(file_size, written[0])
         except BaseException as e:
             if not isinstance(e, (pyrogram.StopTransmission, asyncio.CancelledError)):
                 self.transfer_metrics.add("errors")
@@ -2051,12 +2223,17 @@ class Client(Methods):
                 record_fd = None
 
             if not in_memory:
-                file.close()
-
                 # a preallocated temp file plus its sidecar is a resumable download:
-                # keep both so the next attempt continues where this one stopped
-                if file_size <= 0:
-                    os.remove(temp_file_path)
+                # keep both so the next attempt continues where this one stopped —
+                # except when the server itself ended the file short (or the size
+                # is unknown): there is nothing left to resume, so the partial is
+                # removed, off the loop thread and shielded against a second cancel
+                if file_size <= 0 or isinstance(e, IncompleteDownload):
+                    await asyncio.shield(
+                        loop.run_in_executor(self.executor, discard_download_file, file, temp_file_path)
+                    )
+                else:
+                    file.close()
 
             if isinstance(e, pyrogram.StopTransmission):
                 return None
@@ -2071,15 +2248,13 @@ class Client(Methods):
                 file.name = file_name
                 return file
             else:
-                file.close()
                 file_path = os.path.splitext(temp_file_path)[0]
-                # the rename of a multi-GiB temp file can block on a slow disk;
-                # it happens once per download, but the loop should not pay for it
-                await _offload_move(self, temp_file_path, file_path)
-                try:
-                    os.remove(temp_file_path + ".parts")
-                except OSError:
-                    pass
+                # close plus the rename of a multi-GiB temp file, off the loop
+                # thread: both can block on a slow disk and the loop should not
+                # pay for them
+                await loop.run_in_executor(
+                    self.executor, finish_download_file, file, temp_file_path, file_path
+                )
                 return file_path
 
     async def get_file(
@@ -2094,6 +2269,7 @@ class Client(Methods):
         _write_file: object = None,
         _resume: Optional[set] = None,
         _record: Optional[Callable] = None,
+        _written: Optional[List[int]] = None,
     ) -> AsyncGenerator[bytes, None]:
         sem = self.get_file_semaphore
         # a plain asyncio.Semaphore injected in place of ours takes no priority
@@ -2214,6 +2390,12 @@ class Client(Methods):
                 _write_fd = _write_file.fileno() if _write_mode else -1
                 # resume only makes sense when chunks land on disk at known offsets
                 _resume = _resume if _write_mode else None
+                if _written is not None and _resume:
+                    # chunks a previous attempt already put on disk count as written
+                    _written[0] += sum(
+                        min(chunk_size, file_size - at) if file_size > 0 else chunk_size
+                        for at in _resume
+                    )
                 data_ready = asyncio.Event()
                 # paced transfers each own two read-ahead slots outside the
                 # shared budget and hold at most a quarter of it, so one paused
@@ -2392,6 +2574,9 @@ class Client(Methods):
                             # record rides along inside the same unit
                             await _offload_write(self.loop, self.executor, _write_fd, chunk_data, offset, record=_record, pending=_pending_writes)
                             slots.release()
+
+                            if _written is not None:
+                                _written[0] += len(chunk_data)
                         else:
                             received[offset] = chunk_data
 
@@ -2543,9 +2728,15 @@ class Client(Methods):
                                 # write at this chunk's offset, before it advances
                                 await _offload_write(self.loop, self.executor, _write_fd, first_chunk, offset_bytes, pending=_pending_writes)
                                 disk_slots.release()
+
+                                if _written is not None:
+                                    _written[0] += len(first_chunk)
                             else:
                                 _write_file.seek(0)
                                 _write_file.write(first_chunk)
+
+                                if _written is not None:
+                                    _written[0] += len(first_chunk)
                         current += 1
                         offset_bytes += chunk_size
 
@@ -2579,6 +2770,9 @@ class Client(Methods):
                             yield chunk
                             if _write_file is not None:
                                 await _offload_write(self.loop, self.executor, _write_file.fileno(), chunk, offset_bytes, pending=_pending_writes)
+
+                                if _written is not None:
+                                    _written[0] += len(chunk)
                             current += 1
                             offset_bytes += chunk_size
 
@@ -2885,6 +3079,9 @@ class Client(Methods):
                                     if _write_mode:
                                         await _offload_write(self.loop, self.executor, _write_fd, decrypted_chunk, at, record=_record, pending=_pending_writes)
                                         slots.release()
+
+                                        if _written is not None:
+                                            _written[0] += len(decrypted_chunk)
                                     else:
                                         cdn_received[at] = decrypted_chunk
 
@@ -3024,6 +3221,9 @@ class Client(Methods):
 
                             if _write_file is not None:
                                 _write_file.write(decrypted_chunk)
+
+                                if _written is not None:
+                                    _written[0] += len(decrypted_chunk)
 
                             yield decrypted_chunk
 

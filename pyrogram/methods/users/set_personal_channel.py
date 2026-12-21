@@ -19,6 +19,7 @@
 from typing import Union, Optional
 
 import pyrogram
+from pyrogram import utils
 from pyrogram import raw
 
 
@@ -55,13 +56,13 @@ class SetPersonalChannel:
         else:
             peer = await self.resolve_peer(chat_id)
 
-            if not isinstance(peer, raw.types.InputPeerChannel):
+            if not isinstance(peer, (raw.types.InputPeerChannel, raw.types.InputPeerChannelFromMessage)):
                 return False
 
         return bool(
             await self.invoke(
                 raw.functions.account.UpdatePersonalChannel(
-                    channel=peer
+                    channel=utils.input_peer_to_input_channel(peer)
                 )
             )
         )

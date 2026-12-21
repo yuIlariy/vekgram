@@ -34,6 +34,8 @@ class Chat(Object):
     Parameters:
         id (``int``, *optional*):
             Unique identifier for this chat.
+            Communities use the same form as channels: ``-100`` followed by the community id,
+            which :meth:`~pyrogram.Client.resolve_peer` resolves to an input channel peer.
 
         type (:obj:`~pyrogram.enums.ChatType`, *optional*):
             Type of chat.
@@ -1059,24 +1061,23 @@ class Chat(Object):
         if community is None:
             return None
 
-        peer_id = community.id
-
         return Chat(
-            id=peer_id,
+            id=utils.get_channel_id(community.id),
             type=enums.ChatType.COMMUNITY,
             title=community.title,
             is_creator=getattr(community, "creator", None),
             is_min=getattr(community, "min", None),
+            is_banned=True if isinstance(community, raw.types.CommunityForbidden) else None,
             dc_id=getattr(getattr(community, "photo", None), "dc_id", None),
             raw=community,
             client=client
         )
 
     @staticmethod
-    def _parse_chat(client, chat: Union[raw.types.Chat, raw.types.User, raw.types.Channel, raw.types.Community]) -> Optional["Chat"]:
+    def _parse_chat(client, chat: Union["raw.types.Chat", "raw.types.User", "raw.types.Channel", "raw.types.Community"]) -> Optional["Chat"]:
         if isinstance(chat, (raw.types.Chat, raw.types.ChatForbidden, raw.types.ChatEmpty)):
             return Chat._parse_chat_chat(client, chat)
-        elif isinstance(chat, raw.types.User):
+        elif isinstance(chat, (raw.types.User, raw.types.UserEmpty)):
             return Chat._parse_user_chat(client, chat)
         elif isinstance(chat, raw.types.Community):
             return Chat._parse_community_chat(client, chat)
@@ -1091,13 +1092,16 @@ class Chat(Object):
         chats: Dict[int, "raw.base.Chat"],
         is_chat: bool
     ) -> Optional["Chat"]:
-        from_id = utils.get_raw_peer_id(message.from_id)
-        peer_id = utils.get_raw_peer_id(message.peer_id)
-        chat_id = (peer_id or from_id) if is_chat else (from_id or peer_id)
+        peer = (
+            (message.peer_id or message.from_id)
+            if is_chat
+            else (message.from_id or message.peer_id)
+        )
+        chat_id = utils.get_raw_peer_id(peer)
 
-        if isinstance(message.peer_id, raw.types.PeerUser):
+        if isinstance(peer, raw.types.PeerUser):
             return Chat._parse_user_chat(client, users.get(chat_id))
-        elif isinstance(message.peer_id, raw.types.PeerChat):
+        elif isinstance(peer, raw.types.PeerChat):
             return Chat._parse_chat_chat(client, chats.get(chat_id))
         else:
             raw_chat = chats.get(chat_id)

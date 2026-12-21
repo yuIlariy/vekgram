@@ -32,7 +32,7 @@ import pytest
 import pyrogram
 from pyrogram import raw, enums, types, Client, utils
 from pyrogram.crypto import aes
-from pyrogram.errors import CDNFileHashMismatch, ServiceUnavailable
+from pyrogram.errors import CDNFileHashMismatch, IncompleteDownload, ServiceUnavailable
 from pyrogram.file_id import FileType, FileId
 from pyrogram.client import TransferMetrics
 from tests.e2e import FakeDC, document, make_client as make_e2e_client
@@ -65,6 +65,7 @@ class FakeClient:
     MAX_DISK_WRITE_CHUNKS = pyrogram.Client.MAX_DISK_WRITE_CHUNKS
     MEDIA_POOL_CAP = pyrogram.Client.MEDIA_POOL_CAP
     _media_pool = pyrogram.Client._media_pool
+    executor = None
 
     def __init__(self, chunks):
         self.name = "fake"
@@ -268,18 +269,18 @@ class ShortAfterFirstSession(FakeSession):
 
 async def test_a_download_ends_when_its_workers_do(tmp_path):
     # every parallel worker retires on its first short part, so offsets are left
-    # unclaimed and the completion count never reaches the chunk count
+    # unclaimed and the completion count never reaches the chunk count; the
+    # download must still end, and as a failure since bytes are missing
     client = FakeClient([])
     client.session = ShortAfterFirstSession()
 
-    path = await asyncio.wait_for(
-        client.handle_download(
-            (file_id(), str(tmp_path), "out.bin", False, 20 * CHUNK, None, ())
-        ),
-        timeout=10,
-    )
-
-    assert path is not None
+    with pytest.raises(IncompleteDownload):
+        await asyncio.wait_for(
+            client.handle_download(
+                (file_id(), str(tmp_path), "out.bin", False, 20 * CHUNK, None, ())
+            ),
+            timeout=10,
+        )
 FILE_ID = FileId(
     file_type=FileType.DOCUMENT, dc_id=2, media_id=1, access_hash=1
 ).encode()
@@ -1545,17 +1546,23 @@ def test_progress_due_caps_big_files_at_about_100_callbacks():
 
 
 def test_resolve_download_dir_caches_and_creates(tmp_path):
-    from pyrogram.client import resolve_download_dir, _resolved_download_dirs
+    import shutil
+
+    from pyrogram.client import open_download_file, resolve_download_dir, _resolved_download_dirs
 
     _resolved_download_dirs.clear()
     target = str(tmp_path / "nested" / "dir")
 
     first = resolve_download_dir(target)
     assert first == os.path.abspath(target)
+    # the directory itself is created by open_download_file, off the event loop
+    assert not os.path.exists(first)
+
+    open_download_file(target, os.path.join(target, "f.temp"), 0).close()
     assert os.path.isdir(first)
 
-    os.rmdir(first)
-    assert resolve_download_dir(target) == first, "cached: not recreated behind our back"
+    shutil.rmtree(first)
+    assert resolve_download_dir(target) == first, "cached: the path is cached, creation is not redone here"
 
 
 # ------------------------------------------- regression: path workdir bug
@@ -1613,11 +1620,15 @@ def test_resolve_download_dir_accepts_path_objects_and_recreates(tmp_path):
 
     first = resolve_download_dir(target)
     assert first == os.path.abspath(str(target))
-    assert os.path.isdir(first)
+    # creation happens in open_download_file (executor), not here
+    assert not os.path.exists(first)
 
-    shutil.rmtree(first)
+    shutil.rmtree(first, ignore_errors=True)
     assert resolve_download_dir(target) == first
-    assert os.path.isdir(first), "a deleted directory is recreated, not trusted from cache"
+
+    from pyrogram.client import open_download_file
+    open_download_file(str(target), os.path.join(str(target), "f.temp"), 0).close()
+    assert os.path.isdir(first), "a deleted directory is recreated by the download file open"
 
 
 # ------------------------------------------- paid media downloads in parallel

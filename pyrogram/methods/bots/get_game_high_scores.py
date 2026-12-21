@@ -22,6 +22,7 @@ import pyrogram
 from pyrogram import raw
 from pyrogram import types
 from pyrogram import utils
+from pyrogram.methods.messages.inline_session import invoke_inline
 
 
 class GetGameHighScores:
@@ -67,19 +68,24 @@ class GetGameHighScores:
         """
 
         if inline_message_id is not None:
-            r = await self.invoke(
+            unpacked = utils.unpack_inline_message_id(inline_message_id)
+
+            r = await invoke_inline(
+                self, unpacked.dc_id,
                 raw.functions.messages.GetInlineGameHighScores(
-                    id=utils.unpack_inline_message_id(inline_message_id),
-                    user_id=await self.resolve_peer(user_id)
+                    id=unpacked,
+                    user_id=utils.input_peer_to_input_user(await self.resolve_peer(user_id))
                 )
             )
-        else:
+        elif chat_id is not None and message_id is not None:
             r = await self.invoke(
                 raw.functions.messages.GetGameHighScores(
                     peer=await self.resolve_peer(chat_id),
                     id=message_id,
-                    user_id=await self.resolve_peer(user_id)
+                    user_id=utils.input_peer_to_input_user(await self.resolve_peer(user_id))
                 )
             )
+        else:
+            raise ValueError("chat_id and message_id, or inline_message_id, are required")
 
         return types.List(types.GameHighScore._parse(self, score, r.users) for score in r.scores)

@@ -67,9 +67,7 @@ def get_input_media_from_file_id(
     ttl_seconds: Optional[int] = None,
     has_spoiler: Optional[bool] = None,
     video_cover: Optional["raw.types.InputPhoto"] = None,
-    video_start_timestamp: Optional[int] = None,
-    live_photo: Optional[bool] = None,
-    live_photo_video_file_id: Optional[str] = None
+    video_start_timestamp: Optional[int] = None
 ) -> Union["raw.types.InputMediaPhoto", "raw.types.InputMediaDocument"]:
     """Construct an InputMedia object from a file_id.
 
@@ -91,12 +89,6 @@ def get_input_media_from_file_id(
 
         video_start_timestamp (``int``, *optional*):
             Start timestamp for the video in seconds.
-
-        live_photo (``bool``, *optional*):
-            Pass True if the photo is a live photo.
-
-        live_photo_video_file_id (``str``, *optional*):
-            File identifier of the live photo video counterpart.
 
     Returns:
         :obj:`~pyrogram.raw.types.InputMediaPhoto` | :obj:`~pyrogram.raw.types.InputMediaDocument`:
@@ -126,12 +118,7 @@ def get_input_media_from_file_id(
                 file_reference=decoded.file_reference
             ),
             spoiler=has_spoiler,
-            ttl_seconds=ttl_seconds,
-            live_photo=live_photo,
-            video=get_input_media_from_file_id(
-                live_photo_video_file_id,
-                expected_file_type=FileType.VIDEO
-            ).id if live_photo else None
+            ttl_seconds=ttl_seconds
         )
 
     if file_type in DOCUMENT_TYPES:
@@ -180,7 +167,7 @@ async def parse_messages(
 ) -> List["types.Message"]:
     users = {i.id: i for i in getattr(messages, "users", [])}
     chats = {i.id: i for i in getattr(messages, "chats", [])}
-    topics = {i.id: i for i in getattr(messages, "topics", [])}
+    topics = {i.id: i for i in getattr(messages, "topics", None) or []}
 
     parsed_messages = []
 
@@ -217,7 +204,12 @@ async def parse_messages(
                 if isinstance(m, raw.types.MessageEmpty):
                     continue
 
-                if m.reply_to and isinstance(m.reply_to, raw.types.MessageReplyHeader):
+                # A header without a message id (e.g. only an external reply or a quote)
+                # has no replied message to fetch
+                if (
+                    m.reply_to and isinstance(m.reply_to, raw.types.MessageReplyHeader)
+                    and m.reply_to.reply_to_msg_id is not None
+                ):
                     messages_with_replies[m.id] = m.reply_to
 
                 if m.reply_to and isinstance(m.reply_to, raw.types.MessageReplyStoryHeader):
@@ -225,23 +217,32 @@ async def parse_messages(
 
             if messages_with_replies:
                 # We need a chat id, but some messages might be empty (no chat attribute available)
-                # Scan until we find a message with a chat available (there must be one, because we are fetching replies)
+                # Scan until we find a message with a chat available. There is none when the chat
+                # was missing from the response; replies in that chat are then not fetched.
                 chat_id = next((m.chat.id for m in parsed_messages if m.chat), 0)
 
                 is_all_replies_in_same_chat = not any(m.reply_to_peer_id for m in messages_with_replies.values())
                 reply_messages: List["types.Message"] = []
 
                 if is_all_replies_in_same_chat:
-                    reply_messages = await client.get_messages(
-                        chat_id=chat_id,
-                        reply_to_message_ids=list(messages_with_replies.keys()),
-                        replies=replies - 1
-                    )
+                    if chat_id:
+                        reply_messages = await client.get_messages(
+                            chat_id=chat_id,
+                            reply_to_message_ids=list(messages_with_replies.keys()),
+                            replies=replies - 1
+                        )
                 else:
                     for reply_header in messages_with_replies.values():
+                        if getattr(reply_header, "reply_to_peer_id", None):
+                            reply_chat_id = get_peer_id(reply_header.reply_to_peer_id)
+                        elif chat_id:
+                            reply_chat_id = chat_id
+                        else:
+                            continue
+
                         reply_messages.append(
                             await client.get_messages(
-                                chat_id=get_peer_id(reply_header.reply_to_peer_id) if getattr(reply_header, "reply_to_peer_id", None) else chat_id,
+                                chat_id=reply_chat_id,
                                 message_ids=reply_header.reply_to_msg_id,
                                 replies=replies - 1
                             )
@@ -443,6 +444,58 @@ def get_peer_id(peer: Union[raw.base.Peer, raw.base.InputPeer, raw.base.Requeste
         return ZERO_CHANNEL_ID - peer.channel_id
 
     raise ValueError(f"Peer type invalid: {peer}")
+
+
+def input_peer_to_input_user(peer: "raw.base.InputPeer") -> "raw.base.InputUser":
+    """Turn an InputPeer into the InputUser that names the same user.
+
+    ``InputPeerUser`` becomes ``InputUser``, ``InputPeerUserFromMessage`` becomes
+    ``InputUserFromMessage`` (a user known only from a message they sent has no
+    access hash, so it is named through that message) and ``InputPeerSelf``
+    becomes ``InputUserSelf``. Anything else, including a value that already is an
+    InputUser, is returned unchanged. Never raises.
+
+    Parameters:
+        peer (:obj:`~pyrogram.raw.base.InputPeer`):
+            The peer to convert.
+
+    Returns:
+        :obj:`~pyrogram.raw.base.InputUser`: The converted user, or ``peer`` itself.
+    """
+    if isinstance(peer, raw.types.InputPeerUser):
+        return raw.types.InputUser(user_id=peer.user_id, access_hash=peer.access_hash)
+
+    if isinstance(peer, raw.types.InputPeerUserFromMessage):
+        return raw.types.InputUserFromMessage(peer=peer.peer, msg_id=peer.msg_id, user_id=peer.user_id)
+
+    if isinstance(peer, raw.types.InputPeerSelf):
+        return raw.types.InputUserSelf()
+
+    return peer
+
+
+def input_peer_to_input_channel(peer: "raw.base.InputPeer") -> "raw.base.InputChannel":
+    """Turn an InputPeer into the InputChannel that names the same channel.
+
+    ``InputPeerChannel`` becomes ``InputChannel`` and ``InputPeerChannelFromMessage``
+    becomes ``InputChannelFromMessage`` (a channel known only from a message has no
+    access hash, so it is named through that message). Anything else, including a
+    value that already is an InputChannel, is returned unchanged. Never raises.
+
+    Parameters:
+        peer (:obj:`~pyrogram.raw.base.InputPeer`):
+            The peer to convert.
+
+    Returns:
+        :obj:`~pyrogram.raw.base.InputChannel`: The converted channel, or ``peer`` itself.
+    """
+    if isinstance(peer, raw.types.InputPeerChannel):
+        return raw.types.InputChannel(channel_id=peer.channel_id, access_hash=peer.access_hash)
+
+    if isinstance(peer, raw.types.InputPeerChannelFromMessage):
+        return raw.types.InputChannelFromMessage(peer=peer.peer, msg_id=peer.msg_id, channel_id=peer.channel_id)
+
+    return peer
 
 
 async def resolve_peer_id(client: "pyrogram.Client", peer: Union[int, str]) -> int:
@@ -789,7 +842,7 @@ def parse_text_with_entities(client, message: "raw.types.TextWithEntities", user
             lambda x: x is not None,
             [
                 types.MessageEntity._parse(client, entity, users)
-                for entity in getattr(message, "entities", [])
+                for entity in getattr(message, "entities", None) or []
             ]
         )
     )

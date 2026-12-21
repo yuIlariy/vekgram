@@ -20,6 +20,7 @@ from typing import Union
 
 import pyrogram
 from pyrogram import raw
+from pyrogram import utils
 
 
 class LeaveChat:
@@ -55,10 +56,10 @@ class LeaveChat:
         """
         peer = await self.resolve_peer(chat_id)
 
-        if isinstance(peer, raw.types.InputPeerChannel):
+        if isinstance(peer, (raw.types.InputPeerChannel, raw.types.InputPeerChannelFromMessage)):
             return await self.invoke(
                 raw.functions.channels.LeaveChannel(
-                    channel=await self.resolve_peer(chat_id)
+                    channel=utils.input_peer_to_input_channel(peer)
                 )
             )
         elif isinstance(peer, raw.types.InputPeerChat):
