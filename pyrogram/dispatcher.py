@@ -148,7 +148,6 @@ class Dispatcher:
 
         self.handler_worker_tasks = []
         self.locks_list = []
-        self._modify_lock = asyncio.Lock()
 
         self.updates_queue = asyncio.Queue(
             maxsize=int(os.environ.get("VEKGRAM_UPDATE_QUEUE", 1024))
@@ -418,6 +417,18 @@ class Dispatcher:
 
             utils.run_in_background(_run(), loop)
 
+    def _rebuild_loop_bound_state(self):
+        """Move the update queue to the loop the client now runs on.
+
+        Called by the client when it connects on a new loop, before any update can
+        arrive; whatever is still queued moves across.
+        """
+        old = self.updates_queue
+        self.updates_queue = asyncio.Queue(maxsize=old.maxsize)
+
+        while not old.empty():
+            self.updates_queue.put_nowait(old.get_nowait())
+
     async def enqueue_update(self, update, users, chats) -> bool:
         """Hand an update to the workers, waiting for room. Returns False if dropped."""
         try:
@@ -484,7 +495,7 @@ class Dispatcher:
                     self.locks_list.append(asyncio.Lock())
 
                     self.handler_worker_tasks.append(
-                        self.client.loop.create_task(self.handler_worker(self.locks_list[-1]))
+                        asyncio.create_task(self.handler_worker(self.locks_list[-1]))
                     )
 
                 log.info("Started %s HandlerTasks", self.client.workers)
@@ -509,7 +520,15 @@ class Dispatcher:
         if not self.client.no_updates:
             self.parked = 0
 
-            for i in range(self.client.workers + len(self.relief_workers)):
+            # workers left on a loop that has since closed are gone already and
+            # take no sentinel
+            workers = [
+                task for task in (*self.handler_worker_tasks, *self.relief_workers)
+                if not utils.left_on_another_loop(task)
+            ]
+            sentinels = self.client.workers + len(self.relief_workers) if workers else 0
+
+            for i in range(sentinels):
                 try:
                     self.updates_queue.put_nowait(None)
                 except asyncio.QueueFull:
@@ -525,6 +544,8 @@ class Dispatcher:
                         break
 
             for i in [*self.handler_worker_tasks, *self.relief_workers]:
+                if utils.left_on_another_loop(i):
+                    continue
                 try:
                     await asyncio.wait_for(i, timeout=10)
                 except asyncio.TimeoutError:

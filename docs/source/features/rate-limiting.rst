@@ -99,3 +99,26 @@ Gotchas
 - ``sleep_threshold`` on the client is the other half of this: it decides how long a
   ``FloodWait`` vekgram will sit out for you rather than raise. The limiter tries to keep you
   from ever finding out.
+
+
+Connection stability
+--------------------
+
+Beside pacing, the session keeps the connection itself healthy, so a long download is not
+bounced mid-stream:
+
+- **Salts rotate before they expire.** MTProto salts are retired server-side every so often,
+  and a session holding a retired one is rejected. The ping worker keeps a pool of future
+  salts (``GetFutureSalts``) and switches to the next one *before* the salt in use expires,
+  so a retired salt is never met on the wire. Pool size, the renewal threshold and the minimum
+  interval follow TDLib and can be tuned with ``VEKGRAM_FUTURE_SALTS_COUNT`` (64),
+  ``VEKGRAM_FUTURE_SALTS_THRESHOLD`` (60) and ``VEKGRAM_FUTURE_SALTS_INTERVAL`` (60). Salt
+  times run on the monotonic clock, so a wrong local clock cannot shift the switch-over.
+- **Acks survive a failed send.** If sending a message acknowledgement fails, the ids are
+  kept and sent with the next flush instead of the server resending messages already handled.
+- **One client, many event loops.** A client stopped on one ``asyncio.run`` and started on
+  the next rebuilds its loop-bound state (locks, events, semaphores) instead of hanging on
+  primitives bound to a closed loop.
+- **Proxy failures say what happened.** With ``ipv6=True`` through a SOCKS proxy that has no
+  IPv6 route, the raised error names the missing route and suggests ``ipv6=False`` instead of
+  a bare "network unreachable" (see :doc:`/topics/proxy`).

@@ -44,6 +44,16 @@ percent-decoded, which is how a password holding ``@`` or ``:`` is written there
     app = Client("my_account", proxy="tg://socks?server=11.22.33.44&port=1234")
     app = Client("my_account", proxy="tg://proxy?server=11.22.33.44&port=443&secret=ee...")
 
+.. note::
+
+    Through a SOCKS proxy the dial to the DC is the proxy's, not the client's. With
+    ``ipv6=True`` every DC address is an IPv6 literal, and a proxy without an IPv6 route
+    cannot dial it: the raised ``ProxyError`` then names the missing
+    IPv6 route and the DC it was asked for, and suggests building the client with
+    ``ipv6=False`` (or using a SOCKS5 proxy, which a SOCKS4 proxy cannot express for IPv6
+    at all). SOCKS4 proxies that can resolve the address (SOCKS4a, e.g. ``ssh -D``) still
+    reach IPv6 DCs.
+
 -----
 
 MTProxy

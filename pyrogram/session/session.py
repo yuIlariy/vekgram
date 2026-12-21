@@ -105,6 +105,14 @@ class Session:
     MAX_PENDING_UPDATES = int(os.environ.get("VEKGRAM_MAX_PENDING_UPDATES", 256))
     INLINE_CRYPTO_MAX = int(os.environ.get("VEKGRAM_INLINE_CRYPTO_MAX", 32 * 1024))
 
+    # A new pool of salts is asked for when the pool is empty or the salt in use has
+    #  under a minute left, and never more often than once a minute. Thresholds and
+    #  count are TDLib's:
+    #  https://github.com/tdlib/td/blob/d1085f9cebc5a62379991ae1652673954f229c1f/td/mtproto/AuthData.h#L233-L245
+    FUTURE_SALTS_COUNT = int(os.environ.get("VEKGRAM_FUTURE_SALTS_COUNT", 64))
+    FUTURE_SALTS_THRESHOLD = int(os.environ.get("VEKGRAM_FUTURE_SALTS_THRESHOLD", 60))
+    FUTURE_SALTS_INTERVAL = int(os.environ.get("VEKGRAM_FUTURE_SALTS_INTERVAL", 60))
+
     TRANSPORT_ERRORS = Connection.TRANSPORT_ERRORS
 
     def __init__(
@@ -137,6 +145,15 @@ class Session:
         self.msg_factory = MsgFactory()
 
         self.salt = 0
+
+        # A salt is retired every so often and a session holding a single one is
+        #  rejected once it is: https://core.telegram.org/mtproto/description
+        #  The pool keeps the salts that follow it as (valid_since, valid_until, salt)
+        #  on the monotonic clock, so neither the local clock nor a resynced MTProto
+        #  time offset can move the switch-over.
+        self._salt_valid_until = 0.0
+        self._future_salts: list = []
+        self._future_salts_requested_at = None
 
         self.pending_acks = set()
 
@@ -189,7 +206,39 @@ class Session:
         self.last_packet_received = 0.0
         self.last_used = time.monotonic()
 
+    def _adopt_running_loop(self):
+        """Move the session onto the running loop, ready to be started there.
+
+        A client started on one ``asyncio.run`` and called on the next finds this
+        session's tasks and socket on a loop that is gone, and its locks, events
+        and semaphores bound to it. Everything loop-bound is made anew and the
+        session is marked not started, so the next request restarts it here
+        instead of timing out against a connection nobody reads.
+        """
+        self.loop = asyncio.get_running_loop()
+
+        self._handler_lock = asyncio.Lock()
+        self._packet_semaphore = asyncio.Semaphore(Session.MAX_INFLIGHT_PACKETS)
+        self._update_semaphore = asyncio.Semaphore(32)
+        self._pending_updates = 0
+
+        if self._invoke_semaphore is not None:
+            self._invoke_semaphore = asyncio.Semaphore(Session.MAX_INFLIGHT_MEDIA)
+
+        self.ping_task_event = asyncio.Event()
+
+        self._restart_lock = asyncio.Lock()
+        self._restart_done = asyncio.Event()
+        self._restart_done.set()
+
+        self.is_started = asyncio.Event()
+        self._start_active = False
+        self._start_completed = asyncio.Event()
+
     async def start(self, max_attempts: Optional[int] = None):
+        if self.loop is not asyncio.get_running_loop():
+            self._adopt_running_loop()
+
         self._stopping = False
         self._start_exc = None
         self._start_active = True
@@ -224,7 +273,7 @@ class Session:
                 try:
                     await self.connection.connect()
 
-                    self.recv_task = self.loop.create_task(self.recv_worker())
+                    self.recv_task = asyncio.create_task(self.recv_worker())
 
                     await self.send(raw.functions.Ping(ping_id=0), timeout=handshake_timeout)
 
@@ -262,7 +311,7 @@ class Session:
                             timeout=handshake_timeout
                         )
 
-                    self.ping_task = self.loop.create_task(self.ping_worker())
+                    self.ping_task = asyncio.create_task(self.ping_worker())
 
                     log.info("Session initialized: Layer %s", layer)
                     log.info("Device: %s - %s", self.client.device_model, self.client.app_version)
@@ -367,7 +416,9 @@ class Session:
 
         self.ping_task_event.set()
 
-        if self.ping_task is not None:
+        # tasks a session started on a loop that has since gone (a client stopped on
+        # a later asyncio.run) cannot be awaited from this one; they are dropped
+        if self.ping_task is not None and not utils.left_on_another_loop(self.ping_task):
             try:
                 await self.ping_task
             except (Exception, asyncio.CancelledError):
@@ -375,17 +426,23 @@ class Session:
 
         self.ping_task_event.clear()
 
-        if self.recv_task and self.recv_task is not asyncio.current_task():
+        if (
+            self.recv_task
+            and self.recv_task is not asyncio.current_task()
+            and not utils.left_on_another_loop(self.recv_task)
+        ):
             self.recv_task.cancel()
             try:
                 await self.recv_task
             except (Exception, asyncio.CancelledError):
                 pass
 
-        for task in list(self._packet_tasks):
+        packet_tasks = [task for task in self._packet_tasks if not utils.left_on_another_loop(task)]
+
+        for task in packet_tasks:
             task.cancel()
         if self._packet_tasks:
-            await asyncio.gather(*self._packet_tasks, return_exceptions=True)
+            await asyncio.gather(*packet_tasks, return_exceptions=True)
             self._packet_tasks.clear()
 
         self.stored_msg_ids.clear()
@@ -454,7 +511,7 @@ class Session:
 
         log.warning("Discarding packet and closing connection: %s", reason)
 
-        utils.run_in_background(self._safe_restart(), self.loop)
+        utils.run_in_background(self._safe_restart())
 
     async def handle_packet(self, packet):
         try:
@@ -470,7 +527,7 @@ class Session:
                     self.auth_key_id
                 )
             else:
-                msg_id, seq_no, length, body_bytes, total_len = await self.loop.run_in_executor(
+                msg_id, seq_no, length, body_bytes, total_len = await asyncio.get_running_loop().run_in_executor(
                     self.connection.protocol.crypto_executor,
                     warpcrypto.unpack_message,
                     packet,
@@ -516,7 +573,7 @@ class Session:
             )
 
             if isinstance(msg.body, raw.types.BadServerSalt):
-                self.salt = msg.body.new_server_salt
+                self._set_salt(msg.body.new_server_salt)
 
             # clock codes (msg_id too low/high): the client clock is off, so sync
             # it from the notification's msg_id and let the resend pick a fresh
@@ -590,7 +647,7 @@ class Session:
                 continue
 
             if isinstance(msg.body, raw.types.NewSessionCreated):
-                self.salt = msg.body.server_salt
+                self._set_salt(msg.body.server_salt)
                 continue
 
             msg_id = None
@@ -619,7 +676,12 @@ class Session:
             log.debug("Sending %s acks", len(ack_ids))
 
             try:
-                await self.send(raw.types.MsgsAck(msg_ids=ack_ids), False)
+                try:
+                    await self.send(raw.types.MsgsAck(msg_ids=ack_ids), False)
+                except OSError:
+                    # Still owed: keep them for the next flush
+                    async with self._handler_lock:
+                        self.pending_acks.update(ack_ids)
             except OSError:
                 pass
 
@@ -658,7 +720,87 @@ class Session:
             except (OSError, TimeoutError, RPCError):
                 pass
 
+            if self.ping_task_event.is_set():
+                break
+
+            try:
+                await self._update_future_salts()
+            # Only logged: the salt in use still has a minute left, and a
+            #  BadServerSalt recovers the session anyway.
+            except (OSError, RPCError, BadMsgNotification) as e:
+                log.info("Could not get future salts: %s: %s", type(e).__name__, e)
+
         log.info("PingTask stopped")
+
+    def _set_salt(self, salt: int):
+        """Take a salt the server handed out directly.
+
+        The server only does so when the salt the session holds is not the one it
+        expects, so the pool that salt came from is dropped and asked for again.
+        """
+        self.salt = salt
+        self._salt_valid_until = 0.0
+        self._future_salts.clear()
+
+    def _current_salt(self) -> int:
+        """Get the salt to pack with, moving on to the pooled ones that are due"""
+        if self._future_salts:
+            now = time.monotonic()
+
+            while self._future_salts and self._future_salts[0][0] <= now:
+                _, self._salt_valid_until, self.salt = self._future_salts.pop(0)
+
+        return self.salt
+
+    def _future_salts_due(self) -> bool:
+        now = time.monotonic()
+
+        if (
+            self._future_salts_requested_at is not None
+            and now - self._future_salts_requested_at < self.FUTURE_SALTS_INTERVAL
+        ):
+            return False
+
+        # Promote first, so the deadline checked is the one of the salt in use.
+        self._current_salt()
+
+        return (
+            not self._future_salts
+            or self._salt_valid_until - now <= self.FUTURE_SALTS_THRESHOLD
+        )
+
+    async def _update_future_salts(self):
+        if not self._future_salts_due():
+            return
+
+        self._future_salts_requested_at = time.monotonic()
+
+        # START_TIMEOUT rather than WAIT_TIMEOUT: stop() waits on the ping task, and
+        #  an answer that never comes is simply asked for again a minute later.
+        answer = await self.send(
+            raw.functions.GetFutureSalts(num=self.FUTURE_SALTS_COUNT),
+            timeout=self.START_TIMEOUT
+        )
+
+        # Anything else must not end the ping task: the pool is asked for again later.
+        if not isinstance(answer, FutureSalts):
+            log.info("Could not get future salts: unexpected answer %s", type(answer).__name__)
+            return
+
+        # The answer's `now` is the server's clock: each salt is placed relative to
+        #  it, so a local clock or time offset that is off does not shift them.
+        received_at = time.monotonic()
+
+        self._future_salts = sorted(
+            (
+                received_at + salt.valid_since - answer.now,
+                received_at + salt.valid_until - answer.now,
+                salt.salt
+            )
+            for salt in answer.salts
+        )
+
+        self._current_salt()
 
     async def flush_acks(self):
         """Send whatever acks are owed, however few.
@@ -676,7 +818,13 @@ class Session:
 
         log.debug("Sending %s acks", len(ack_ids))
 
-        await self.send(raw.types.MsgsAck(msg_ids=ack_ids), False)
+        try:
+            await self.send(raw.types.MsgsAck(msg_ids=ack_ids), False)
+        except BaseException:
+            # Still owed: keep them for the next flush
+            async with self._handler_lock:
+                self.pending_acks.update(ack_ids)
+            raise
 
     def _schedule_update(self, body):
         if self._pending_updates >= Session.MAX_PENDING_UPDATES:
@@ -692,7 +840,7 @@ class Session:
 
             return
 
-        task = utils.run_in_background(self._run_update(body), self.loop)
+        task = utils.run_in_background(self._run_update(body))
         self._pending_updates += 1
         task.add_done_callback(self._update_done)
 
@@ -789,8 +937,9 @@ class Session:
                 self._packet_semaphore.release()
                 break
 
-            task = self.loop.create_task(self._handle_packet_wrapper(packet))
-            task.add_done_callback(lambda _: self._packet_semaphore.release())
+            task = asyncio.create_task(self._handle_packet_wrapper(packet))
+            # the semaphore it took, not whatever the session holds when it ends
+            task.add_done_callback(lambda _, slots=self._packet_semaphore: slots.release())
 
         log.info("NetworkTask stopped")
 
@@ -839,19 +988,19 @@ class Session:
                     message.msg_id,
                     message.seq_no,
                     serialized,
-                    self.salt,
+                    self._current_salt(),
                     self.session_id,
                     self.auth_key,
                     self.auth_key_id
                 )
             else:
-                payload = await self.loop.run_in_executor(
+                payload = await asyncio.get_running_loop().run_in_executor(
                     self.connection.protocol.crypto_executor,
                     warpcrypto.pack_message,
                     message.msg_id,
                     message.seq_no,
                     serialized,
-                    self.salt,
+                    self._current_salt(),
                     self.session_id,
                     self.auth_key,
                     self.auth_key_id
@@ -903,7 +1052,7 @@ class Session:
             if isinstance(result, raw.types.BadServerSalt):
                 if retry > 3:
                     raise BadMsgNotification(result.error_code)
-                self.salt = result.new_server_salt
+                # handle_packet has already taken the new salt, so this only re-sends.
                 return await self.send(data, wait_response, timeout, retry + 1)
 
             return result
@@ -929,6 +1078,9 @@ class Session:
         sleep_threshold: float = SLEEP_THRESHOLD
     ):
         self.last_used = time.monotonic()
+
+        if self.loop is not asyncio.get_running_loop() and not self._closed:
+            self._adopt_running_loop()
 
         if self._invoke_semaphore is None:
             return await self._invoke(query, retries, timeout, sleep_threshold)
