@@ -92,6 +92,7 @@ class Session:
     MEDIA_WAIT_TIMEOUT = int(os.environ.get("VEKGRAM_MEDIA_TIMEOUT", 60))
     SLEEP_THRESHOLD = 10
     MAX_RETRIES = 10
+    KEY_REJECTIONS = int(os.environ.get("VEKGRAM_KEY_REJECTIONS", 3))
     ACKS_THRESHOLD = 10
     PING_INTERVAL = 5
     MEDIA_PING_INTERVAL = int(os.environ.get("VEKGRAM_MEDIA_PING_INTERVAL", 30))
@@ -171,6 +172,7 @@ class Session:
         self._skew_breaches = 0
         self._msg_id_floor = 0
         self._teardown_started = False
+        self._key_rejections = 0
 
         self.is_started = asyncio.Event()
         self._start_exc = None
@@ -411,6 +413,13 @@ class Session:
             if result.value is None:
                 result.value = value
             result.event.set()
+
+    @property
+    def auth_key_rejected(self) -> bool:
+        # transport error -404 means the datacentre forgot this auth key; after
+        # KEY_REJECTIONS refusals in a row the key is dead and the session (plus
+        # every cached session for that DC sharing the key) must be replaced
+        return self._key_rejections >= self.KEY_REJECTIONS
 
     @property
     def is_restarting(self) -> bool:
@@ -741,6 +750,11 @@ class Session:
                 break
 
             reason = transport_error(packet)
+
+            if reason is None:
+                self._key_rejections = 0
+            elif packet and len(packet) >= 4 and int.from_bytes(packet, "little", signed=True) == -404:
+                self._key_rejections += 1
 
             if reason is not None:
                 log.warning(reason)

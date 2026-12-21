@@ -16,6 +16,7 @@
 #  You should have received a copy of the GNU Lesser General Public License
 #  along with Pyrogram.  If not, see <http://www.gnu.org/licenses/>.
 
+import asyncio
 import logging
 
 import pyrogram
@@ -83,7 +84,7 @@ class Start:
             self.me = await self.get_me()
             enable_default_bot_rate_limiter(self)
             await self.initialize()
-        except (Exception, KeyboardInterrupt):
+        except (Exception, KeyboardInterrupt, asyncio.CancelledError):
             try:
                 await self.disconnect()
             except Exception:

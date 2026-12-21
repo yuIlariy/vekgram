@@ -1412,3 +1412,36 @@ async def test_a_deliberate_stop_adds_no_reconnect_delay(monkeypatch):
     await s.recv_worker()
 
     assert not sleeps, f"a deliberate teardown must not wait before exiting, got {sleeps}"
+
+
+async def test_transport_404_marks_the_auth_key_rejected_after_key_rejections(monkeypatch):
+    # transport error -404 = the DC forgot the auth key; after KEY_REJECTIONS
+    # in a row the session must report auth_key_rejected so get_session drops it
+    s = make_session()
+    s.is_started.set()
+
+    packet404 = (-404).to_bytes(4, "little", signed=True)
+
+    class RefusingConn(FakeConn):
+        def __init__(self):
+            self.n = 0
+
+        async def recv(self):
+            self.n += 1
+            return packet404 if self.n <= s.KEY_REJECTIONS + 1 else b"\x00" * 64
+
+    conn = RefusingConn()
+    s.connection = conn
+    monkeypatch.setattr(s, "_safe_restart", lambda: asyncio.sleep(0))
+    real_sleep = asyncio.sleep
+
+    async def no_wait(delay, *a):
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", no_wait)
+
+    assert not s.auth_key_rejected
+    for expected in range(1, s.KEY_REJECTIONS + 1):
+        await s.recv_worker()
+        assert s._key_rejections == expected
+        assert s.auth_key_rejected == (expected >= s.KEY_REJECTIONS)
