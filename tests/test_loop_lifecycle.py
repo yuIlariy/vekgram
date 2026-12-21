@@ -116,9 +116,12 @@ def app(monkeypatch):
 
 
 async def _wait_until(predicate, timeout=2):
-    async with asyncio.timeout(timeout):
+    # asyncio.timeout only exists from Python 3.11; wait_for keeps this on 3.10 too
+    async def poll():
         while not predicate():
             await asyncio.sleep(0.005)
+
+    await asyncio.wait_for(poll(), timeout)
 
 
 async def _exercise(app, tag):
