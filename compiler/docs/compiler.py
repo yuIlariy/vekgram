@@ -199,6 +199,10 @@ def pyrogram_api():
             answer_shipping_query
             answer_web_app_query
             answer_widget_query
+            edit_bot_profile_widget_chat_data
+            edit_bot_profile_widget_data
+            get_bot_profile_widget_public_data
+            get_bot_profile_widget_query_answer
             can_bot_send_message
             check_bot_username
             create_bot
@@ -597,8 +601,25 @@ def pyrogram_api():
             get_address_ton_wallet
             get_ton_wallet_ownership_proof_challenge
             get_ton_wallet_state
+            get_ton_wallet_stake_transaction
+            get_ton_wallet_staking_info
+            get_ton_wallet_unstake_transaction
             get_user_ton_wallet_addresses
             replace_ton_wallet
+        """,
+        newsfeed="""
+        Newsfeed
+            click_newsfeed_sponsored_message
+            get_newsfeed
+            get_newsfeed_interest_categories
+            get_newsfeed_sponsored_messages
+            get_recommended_newsfeed
+            read_newsfeed
+            report_newsfeed_sponsored_message
+            search_recommended_newsfeed
+            set_newsfeed_interest_categories
+            set_newsfeed_message_interest
+            view_newsfeed_sponsored_message
         """,
         premium="""
         Premium
@@ -799,6 +820,8 @@ def pyrogram_api():
             TonWalletCard
             TonWalletCardSticker
             TonWalletState
+            TonWalletStakingInfo
+            TonWalletStakingTransaction
             UserRating
             UserTonWalletAddress
             NoPaidMessagesToken
@@ -806,6 +829,7 @@ def pyrogram_api():
             ShareThemeBackdrop
             AcceptedGiftTypes
             BotVerification
+            BotResults
             BusinessBotRights
             ChatFolderInviteLinkInfo
             ChatFullInfo
@@ -938,6 +962,17 @@ def pyrogram_api():
             SuggestedPostPrice
             SuggestedPostRefunded
             TextQuote
+            NewsfeedInterestCategories
+            NewsfeedInterestCategory
+            NewsfeedItemInterestCategories
+            NewsfeedItemMessage
+            NewsfeedItemMessageAlbum
+            NewsfeedPosition
+            NewsfeedRecommendations
+            NewsfeedSponsoredMessage
+            NewsfeedSponsoredMessages
+            SponsoredMessageReportOption
+            SponsoredMessageReportResult
             TonConnectRequest
             TonWalletTransfer
             UpgradedGiftAttributeId
@@ -1056,7 +1091,6 @@ def pyrogram_api():
             LoginUrl
             ForceReply
             CallbackQuery
-            BotResults
             WidgetQuery
             SharedWidgetQuery
             WidgetQueryType
@@ -1064,6 +1098,7 @@ def pyrogram_api():
             WidgetQueryTypeSignData
             WidgetQueryTypeSentTransaction
             WidgetQueryWallet
+            WidgetPublicData
             GameHighScore
             CallbackGame
             WebAppInfo
@@ -1116,6 +1151,7 @@ def pyrogram_api():
             InlineQueryResultAudio
             InlineQueryResultContact
             InlineQueryResultDocument
+            InlineQueryResultGame
             InlineQueryResultAnimation
             InlineQueryResultLocation
             InlineQueryResultPhoto
@@ -1267,6 +1303,7 @@ def pyrogram_api():
             ProxyScheme
             ReplyColor
             SentCodeType
+            SponsoredMessageReportStatus
             StickerType
             StickerFormat
             StoriesPrivacyRules
