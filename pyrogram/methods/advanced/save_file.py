@@ -305,7 +305,10 @@ class SaveFile:
                     max(1, remaining_parts),
                 )
                 queue = asyncio.Queue(n_workers)
-                budget = ReadAhead(self.read_ahead_slots)
+                budget = ReadAhead(
+                    self.read_ahead_slots,
+                    own=ReadAhead.OWN_SLOTS if (is_bot or not is_premium) else 0,
+                )
                 workers = [
                     self.loop.create_task(worker(pool[i % len(pool)]))
                     for i in range(n_workers)
@@ -315,10 +318,16 @@ class SaveFile:
                 raise
 
             next_batch_task = None
-            # a fresh pacer per upload (never shared across files): each file
-            # starts small, climbs to max(rate, 300) and holds there on its own,
-            # so one file's floods never drag another file's rate down
-            _pacer = AdaptiveBucket(
+            # one pacer per client for paced accounts: parallel uploads share
+            # the quota instead of multiplying it into a flood herd. Uploads go
+            # to a single DC, so there is no cross-DC coupling here. Premium
+            # users keep their own unpaced path below.
+            _pacer = self._transfer_shared.setdefault(
+                "upload_pacer",
+                AdaptiveBucket(
+                    rate=rate_limit, ceiling=max(rate_limit, 300), burst=PACER_BURST, step=1.0
+                )
+            ) if (is_bot or not is_premium) else AdaptiveBucket(
                 rate=rate_limit, ceiling=max(rate_limit, 300), burst=PACER_BURST, step=1.0
             )
             # bots and plain users are paced; premium users have the bandwidth

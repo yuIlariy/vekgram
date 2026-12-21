@@ -55,7 +55,9 @@ from pyrogram.errors import (
     Flood,
     FloodPremiumWait,
     FloodWait,
+    InternalServerError,
     PersistentTimestampInvalid,
+    ServiceUnavailable,
     PersistentTimestampOutdated,
     SessionPasswordNeeded,
     Unauthorized,
@@ -302,20 +304,81 @@ class ReadAhead:
     to return those slots or the pool bleeds away one transfer at a time.
     """
 
-    __slots__ = ("_budget", "_held")
+    OWN_SLOTS = 2
 
-    def __init__(self, budget: asyncio.Semaphore):
+    __slots__ = ("_budget", "_own", "_cap", "_shared", "_private")
+
+    def __init__(self, budget: asyncio.Semaphore, cap: Optional[int] = None, own: int = 0):
         self._budget = budget
-        self._held = 0
+        self._own = asyncio.Semaphore(own) if own else None
+        self._cap = asyncio.Semaphore(cap) if cap else None
+        self._shared = 0
+        self._private = 0
+
+    @property
+    def _held(self) -> int:
+        return self._shared + self._private
+
+    async def _either(self) -> asyncio.Semaphore:
+        # own slots first, so a paused stream cannot eat the shared budget
+        if self._own is None:
+            await self._budget.acquire()
+            return self._budget
+
+        if not self._own.locked():
+            await self._own.acquire()
+            return self._own
+
+        if not self._budget.locked():
+            await self._budget.acquire()
+            return self._budget
+
+        waits = {
+            asyncio.ensure_future(self._own.acquire()): self._own,
+            asyncio.ensure_future(self._budget.acquire()): self._budget,
+        }
+
+        try:
+            await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            won = [
+                slot for wait, slot in waits.items()
+                if not wait.cancel() and not wait.cancelled() and wait.exception() is None
+            ]
+
+            for slot in won[1:]:
+                slot.release()
+
+        return won[0]
 
     async def acquire(self):
-        await self._budget.acquire()
-        self._held += 1
+        if self._cap is not None:
+            await self._cap.acquire()
+
+        try:
+            slot = await self._either()
+        except BaseException:
+            if self._cap is not None:
+                self._cap.release()
+            raise
+
+        if slot is self._own:
+            self._private += 1
+        else:
+            self._shared += 1
 
     def release(self):
-        if self._held:
-            self._held -= 1
+        if self._shared:
+            self._shared -= 1
             self._budget.release()
+        elif self._private:
+            self._private -= 1
+            self._own.release()
+        else:
+            return
+
+        if self._cap is not None:
+            self._cap.release()
 
     def release_all(self):
         while self._held:
@@ -926,6 +989,8 @@ class Client(Methods):
         self.media_sessions = {}
         self.media_session_pools = {}
         self._media_pool_demand = {}
+        self._media_pool_users = {}
+        self._transfer_shared = {}
         self.cdn_session_pools = {}
         self._cdn_pool_demand = {}
         self._session_locks = {}
@@ -1098,6 +1163,8 @@ class Client(Methods):
         reaped = 0
 
         for dc_id in list(self.media_session_pools):
+            if self._media_pool_users.get(dc_id):
+                continue  # a transfer is drawing from this pool right now
             reaped += await self._reap_session_pool(
                 self.media_session_pools, self._media_sessions_locks, dc_id, now, idle_timeout
             )
@@ -2087,7 +2154,14 @@ class Client(Methods):
                 total_chunks = math.ceil((file_size - offset_bytes) / chunk_size)
                 pool_size = min(dl_pool_size, total_chunks)
                 needs_pool = min(total, total_chunks) > 1
+                _paced_early = _is_bot or not _is_premium
                 if needs_pool:
+                    if _paced_early:
+                        # leave the sessions already demanded by transfers that
+                        # are running on this DC, so a new file does not crowd
+                        # them out of the pool cap
+                        pool_size = max(0, pool_size - self._media_pool_demand.get(dc_id, 0))
+
                     pool_task = await pool_lease.enter_async_context(
                         self._media_pool(dc_id, pool_size)
                     )
@@ -2099,7 +2173,15 @@ class Client(Methods):
                 # resume only makes sense when chunks land on disk at known offsets
                 _resume = _resume if _write_mode else None
                 data_ready = asyncio.Event()
-                buffer_slots = ReadAhead(self.read_ahead_slots)
+                # paced transfers each own two read-ahead slots outside the
+                # shared budget and hold at most a quarter of it, so one paused
+                # stream cannot starve the others
+                buffer_slots = ReadAhead(
+                    self.read_ahead_slots,
+                    max(ReadAhead.OWN_SLOTS, self.MAX_READ_AHEAD_CHUNKS // 4)
+                    if _paced_early and not _write_mode else None,
+                    ReadAhead.OWN_SLOTS if _paced_early else 0,
+                )
                 # write-mode downloads draw from the tighter disk budget: a
                 # chunk stays resident until its offloaded pwrite completes
                 disk_slots = ReadAhead(self.disk_write_slots)
@@ -2111,23 +2193,35 @@ class Client(Methods):
                 _pending_writes = set()
                 _done_count = 0
                 _total_chunks = 0
-                # a fresh pacer per file: each DC's transfer starts small and
-                # climbs on its own, so one DC's floods never drag the rate
-                # under another DC's in-flight workers - a pacer shared across
-                # DCs serializes them and parks the slow DCs at the dragged
-                # rate (this is what made DC 5/1 files crawl)
-                _getfile_rate = AdaptiveBucket(
-                    rate=dl_rate, ceiling=max(dl_rate, 150), burst=dl_burst
-                )
                 # bots and plain users are paced; premium users have the
                 # bandwidth and are left unpaced
                 _paced = _is_bot or not _is_premium
+                if _paced:
+                    # one pacer per (client, DC): parallel transfers on the same
+                    # DC share the quota instead of multiplying it into a flood
+                    # herd, while different DCs stay isolated - a pacer shared
+                    # across DCs would let one DC's floods drag every other DC's
+                    # rate down (this is what made DC 5/1 files crawl)
+                    _getfile_rate = self._transfer_shared.setdefault(
+                        ("download_pacer", dc_id),
+                        AdaptiveBucket(rate=dl_rate, ceiling=max(dl_rate, 150), burst=dl_burst),
+                    )
+                    _in_flight = self._transfer_shared.setdefault(
+                        "download_in_flight",
+                        asyncio.Semaphore(max(1, dl_pool_size * dl_workers_per_session)),
+                    )
+                else:
+                    _getfile_rate = AdaptiveBucket(
+                        rate=dl_rate, ceiling=max(dl_rate, 150), burst=dl_burst
+                    )
+                    _in_flight = None
                 # fresh per file: one file's flood episode must not mute or
                 # delay another file's logging/ pacing state
                 _dl_flood_gate = FloodWaitGate()
 
-                async def _worker(session):
+                async def _worker(pool, at):
                     nonlocal _done_count
+                    session = pool[at % len(pool)]
                     # a chunk bound for disk stays resident until its offloaded
                     # pwrite completes, so write-mode draws the tighter budget
                     slots = disk_slots if _write_mode else buffer_slots
@@ -2142,22 +2236,77 @@ class Client(Methods):
 
                         try:
                             flood_retries = 0
+                            busy = 0
+                            slept = 0.0
+                            drops = 0
+                            retries = 1
 
                             while True:
                                 if _paced:
                                     await _getfile_rate.acquire()
 
                                 try:
-                                    r = await session.invoke(
-                                        raw.functions.upload.GetFile(
-                                            location=location,
-                                            offset=offset,
-                                            limit=chunk_size,
-                                        ),
-                                        timeout=Session.MEDIA_WAIT_TIMEOUT,
-                                        sleep_threshold=0,
-                                    )
+                                    if _in_flight is not None:
+                                        async with _in_flight:
+                                            r = await session.invoke(
+                                                raw.functions.upload.GetFile(
+                                                    location=location,
+                                                    offset=offset,
+                                                    limit=chunk_size,
+                                                ),
+                                                retries=retries,
+                                                timeout=Session.MEDIA_WAIT_TIMEOUT,
+                                                sleep_threshold=0,
+                                            )
+                                    else:
+                                        r = await session.invoke(
+                                            raw.functions.upload.GetFile(
+                                                location=location,
+                                                offset=offset,
+                                                limit=chunk_size,
+                                            ),
+                                            retries=retries,
+                                            timeout=Session.MEDIA_WAIT_TIMEOUT,
+                                            sleep_threshold=0,
+                                        )
                                     break
+                                except (InternalServerError, ServiceUnavailable) as e:
+                                    # the DC is busy: cut this DC's shared pacer and
+                                    # back off 1, 2, 4, ... 30 s, for up to
+                                    # 30 * MAX_RETRIES s per part, instead of letting
+                                    # one 503 end the whole file after the retries
+                                    amount = min(2 ** busy, 30)
+
+                                    if slept + amount > 30 * Session.MAX_RETRIES:
+                                        raise
+
+                                    busy += 1
+                                    slept += amount
+                                    _getfile_rate.on_flood()
+                                    log.warning(
+                                        '[%s] Retrying "upload.GetFile" in %s seconds due to: %s',
+                                        self.name, amount, e,
+                                    )
+                                    await asyncio.sleep(amount + flood_wait_jitter(amount))
+                                except (OSError, TimeoutError):
+                                    if not _paced:
+                                        if retries > 1:
+                                            raise
+
+                                        retries = Session.MAX_RETRIES
+                                        continue
+
+                                    drops += 1
+
+                                    if drops >= Session.MAX_RETRIES:
+                                        raise
+
+                                    # a dropped connection is retried on another
+                                    # session of the pool, with a small retry budget
+                                    # per drop so it is not reset for good
+                                    retries = 2
+                                    session = pool[(at + drops) % len(pool)]
+                                    continue
                                 except (FloodWait, FloodPremiumWait) as e:
                                     amount = e.value
 
@@ -2165,6 +2314,10 @@ class Client(Methods):
                                         raise
 
                                     flood_retries += 1
+                                    if _paced and len(pool) > 1:
+                                        # re-fire the retry on another session of the
+                                        # pool so flooded workers do not pile onto one
+                                        session = pool[(at + flood_retries) % len(pool)]
                                     self.transfer_metrics.add("flood_waits")
                                     self.transfer_metrics.add("flood_wait_seconds", amount)
                                     self.transfer_metrics.add("retries")
@@ -2220,6 +2373,10 @@ class Client(Methods):
                         return []
 
                     pool = await pool_task
+
+                    if _paced:
+                        pool = pool[:dl_pool_size]
+
                     n_sessions = len(pool)
 
                     if not n_sessions:
@@ -2238,7 +2395,7 @@ class Client(Methods):
                             work.put_nowait(at)
 
                     started = [
-                        asyncio.ensure_future(_worker(pool[i % n_sessions]))
+                        asyncio.ensure_future(_worker(pool, i))
                         for i in range(
                             min(dl_pool_size * dl_workers_per_session, chunks_needed)
                         )
@@ -3074,6 +3231,7 @@ class Client(Methods):
     @contextlib.asynccontextmanager
     async def _media_pool(self, dc_id: int, n: int):
         self._media_pool_demand[dc_id] = self._media_pool_demand.get(dc_id, 0) + n
+        self._media_pool_users[dc_id] = self._media_pool_users.get(dc_id, 0) + 1
         task = asyncio.ensure_future(
             self._get_media_session_pool(
                 dc_id, min(self._media_pool_demand[dc_id], self.MEDIA_POOL_CAP)
@@ -3084,6 +3242,7 @@ class Client(Methods):
         try:
             yield task
         finally:
+            self._media_pool_users[dc_id] -= 1
             remaining = self._media_pool_demand.get(dc_id, n) - n
 
             if remaining > 0:
