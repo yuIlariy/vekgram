@@ -38,6 +38,7 @@ class InlineQueryResult(Object):
     - :obj:`~pyrogram.types.InlineQueryResultAudio`
     - :obj:`~pyrogram.types.InlineQueryResultContact`
     - :obj:`~pyrogram.types.InlineQueryResultDocument`
+    - :obj:`~pyrogram.types.InlineQueryResultGame`
     - :obj:`~pyrogram.types.InlineQueryResultAnimation`
     - :obj:`~pyrogram.types.InlineQueryResultLocation`
     - :obj:`~pyrogram.types.InlineQueryResultPhoto`
@@ -82,6 +83,7 @@ class InlineQueryResult(Object):
         from .inline_query_result_cached_document import InlineQueryResultCachedDocument
         from .inline_query_result_cached_photo import InlineQueryResultCachedPhoto
         from .inline_query_result_document import InlineQueryResultDocument
+        from .inline_query_result_game import InlineQueryResultGame
         from .inline_query_result_photo import InlineQueryResultPhoto
         from .inline_query_result_video import InlineQueryResultVideo
         from .inline_query_result_voice import InlineQueryResultVoice
@@ -127,6 +129,9 @@ class InlineQueryResult(Object):
             return None
 
         type_ = result.type or "article"
+
+        if type_ == "game":
+            return InlineQueryResultGame(id=result.id, title=result.title)
         url = result.url or (result.content.url if result.content is not None else None)
 
         if type_ == "photo" and url:

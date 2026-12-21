@@ -45,20 +45,31 @@ class Object:
                 The Client instance to bind this object with. Useful to re-enable bound methods after serializing and
                 deserializing Pyrogram objects with ``repr`` and ``eval``.
         """
-        self._client = client
+        seen = set()
+        stack = [self]
 
-        for i in self.__dict__:
-            o = getattr(self, i)
+        while stack:
+            value = stack.pop()
 
-            if isinstance(o, Object):
-                o.bind(client)
+            if not isinstance(value, (Object, list, tuple, set, frozenset, dict)) or id(value) in seen:
+                continue
+
+            seen.add(id(value))
+
+            if isinstance(value, Object):
+                value._client = client
+                stack.extend(value.__dict__.values())
+            elif isinstance(value, dict):
+                stack.extend(value.values())
+            else:
+                stack.extend(value)
 
     @staticmethod
     def default(obj: "Object"):
         if isinstance(obj, bytes):
             return repr(obj)
 
-        # https://t.me/vekgramchat/167281
+        # https://t.me/pyrogramchat/167281
         # Instead of re.Match, which breaks for python <=3.6
         if isinstance(obj, typing.Match):
             return repr(obj)
