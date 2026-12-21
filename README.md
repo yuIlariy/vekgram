@@ -37,7 +37,7 @@ app.run()
 ### Key Features
 
 - **Drop-in Replacement** — New code says `from vekgram import ...`; existing `from pyrogram import ...` or `from wzgram import ...` codebases migrate with zero changes, since all three names are one module.
-- **Up-to-Date** — Bot API 10.5 (November 22, 2026) and the latest TL layer: Gifts, Stories, Topics, Business Accounts, Giveaways, bot settings, widgets, rich messages.
+- **Up-to-Date** — Bot API 10.5 and the latest TL layer: Gifts, Stories, Topics, Business Accounts, Giveaways, bot settings, widgets, rich messages.
 - **Async Natively** — Fully `async`/`await` throughout. Also usable synchronously via `app.run()` for convenience.
 - **Type-hinted** — Every type and method is annotated for excellent editor support.
 - **Fast** — Boosted by a high-performance cryptography library written in Rust. `vekgram[fast]` uses [WarpCrypto](https://github.com/rjriajul/WarpCrypto) (`warpcrypto`); `vekgram[swift]` uses [SwiftCrypto](https://github.com/yuIlariy/swiftcrypto) instead. Pick one extra — each installs only its own backend.
