@@ -1727,3 +1727,15 @@ def test_transfer_pacers_match_the_wzgram_shape():
     assert "random.uniform(0.8, 1.2)" in pathlib.Path(
         __file__).resolve().parents[1].joinpath("pyrogram/session/session.py").read_text(encoding="utf-8")
     assert "UPDATES_WATCHDOG_INTERVAL * random.uniform(0.9, 1.1)" in client_src
+
+
+async def test_media_without_a_name_size_or_mime_type_still_downloads(client):
+    # getattr only falls back when the attribute is missing; a media object
+    # whose mime_type/file_size is None used to reach the size checks as None
+    media = fake_media(None)
+    media.file_size = None
+    media.mime_type = None
+
+    result = await client.download_media(types.PaidMediaInfo(stars_amount=5, media=[media]))
+
+    assert [os.path.splitext(path)[1] for path in result] == [".zip"]

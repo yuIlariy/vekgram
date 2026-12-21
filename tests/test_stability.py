@@ -2658,3 +2658,20 @@ async def test_small_packets_are_handled_inline_and_big_ones_still_get_a_task(mo
     finally:
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
+
+
+class _CancelledStartClient(_StartClient):
+    async def get_me(self):
+        raise asyncio.CancelledError
+
+
+async def test_a_cancelled_start_still_disconnects():
+    # CancelledError is not an Exception: without it in the except clause a
+    # start() cancelled after connect() skips the cleanup and leaves the
+    # client connected
+    client = _CancelledStartClient()
+
+    with pytest.raises(asyncio.CancelledError):
+        await client.start()
+
+    assert client.disconnected
