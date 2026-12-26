@@ -2,6 +2,7 @@
 # S2: random 12..1024 MTProto 2.0 padding on outbound messages.
 
 import hashlib
+import itertools
 import os
 import random
 import struct
@@ -121,6 +122,7 @@ from tests.test_session import (
     MsgIdTimeOffsetDummyClient,
     SaltConn,
     _wait_until,
+    feed,
     salt_session,
     server_msg_id,
 )
@@ -149,18 +151,27 @@ def _clock(monkeypatch):
     return state
 
 
-def test_default_ping_interval_matches_official_clients(monkeypatch):
-    # TDLib's default PingInterval is 60 s; a 5 s metronome is a bot fingerprint
-    monkeypatch.delenv("VEKGRAM_PING_INTERVAL", raising=False)
-    monkeypatch.setattr(session_mod, "os", __import__("os"))  # keep real os; env was cleared
+def test_default_ping_interval_matches_official_clients():
+    # TDLib's default PingInterval is 60 s; a 5 s metronome is a bot fingerprint.
+    # Checked in a subprocess: the const is read at import time, and reloading the
+    # module in-process would replace the Session class the other tests patch.
+    import subprocess
+    import sys
 
-    import importlib
+    env = {k: v for k, v in os.environ.items() if k != "VEKGRAM_PING_INTERVAL"}
+    out = subprocess.run(
+        [sys.executable, "-c", "from pyrogram.session.session import Session; print(Session.PING_INTERVAL)"],
+        capture_output=True, text=True, env=env,
+    )
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == "60.0"
 
-    importlib.reload(session_mod)
-    try:
-        assert session_mod.Session.PING_INTERVAL == 60.0
-    finally:
-        importlib.reload(session_mod)
+    env["VEKGRAM_PING_INTERVAL"] = "12"
+    out = subprocess.run(
+        [sys.executable, "-c", "from pyrogram.session.session import Session; print(Session.PING_INTERVAL)"],
+        capture_output=True, text=True, env=env,
+    )
+    assert out.stdout.strip() == "12.0"
 
 
 async def test_ping_is_skipped_while_the_link_is_busy(monkeypatch):
@@ -593,3 +604,133 @@ async def test_aux_sources_extend_the_upload_pool(tmp_path):
     assert aux_dc.served > 0, "the aux account must upload part of the file"
     assert dc.served > 0, "the own pool uploads the rest"
     assert dc.served + aux_dc.served == size // (512 * 1024), "every 512 KiB part uploaded exactly once across both accounts"
+
+
+# ------------------------------------------- S7: container batching on non-media sessions
+
+from io import BytesIO as _BytesIO
+
+from pyrogram.raw.core import MsgContainer, TLObject
+
+
+def _container_session(monkeypatch, clock, is_media=False):
+    """Session whose packed bodies are recorded; answers every inner message."""
+    s, sent = salt_session(monkeypatch, clock)
+    s.is_started.set()
+    if is_media:
+        s.is_media = True
+
+    packed_bodies = []
+    server_ids = itertools.count()
+
+    def pack(msg_id, seq_no, body, salt, *rest):
+        packed_bodies.append(body)
+
+        try:
+            obj = TLObject.read(_BytesIO(body))
+        except KeyError:
+            return b"p"
+
+        if isinstance(obj, MsgContainer):
+            for m in obj.messages:
+                reply = s.connection.answer(m.body.ID, m.msg_id)
+                if reply is not None:
+                    asyncio.ensure_future(feed(s, reply, server_msg_id(clock["real"]) + 4 * next(server_ids)))
+        else:
+            reply = s.connection.answer(obj.ID, msg_id)
+            if reply is not None:
+                asyncio.ensure_future(feed(s, reply, server_msg_id(clock["real"]) + 4 * next(server_ids)))
+
+        return b"p"
+
+    monkeypatch.setattr(session_mod, "_pack_message", pack)
+    return s, packed_bodies
+
+
+async def test_small_messages_on_the_main_session_share_one_container(monkeypatch):
+    clock = _clock(monkeypatch)
+    s, bodies = _container_session(monkeypatch, clock)
+    monkeypatch.setattr(Session, "MSG_BATCH", True)
+    monkeypatch.setattr(Session, "BATCH_FLUSH_MIN_MS", 1.0)
+    monkeypatch.setattr(Session, "BATCH_FLUSH_MAX_MS", 2.0)
+
+    await s.send(raw.functions.Ping(ping_id=1), wait_response=False)
+    await s.send(raw.functions.Ping(ping_id=2), wait_response=False)
+    await s.send(raw.functions.Ping(ping_id=3), wait_response=False)
+    await asyncio.sleep(0.05)  # let the jittered flush fire
+
+    containers = [b for b in bodies if TLObject.read(_BytesIO(b)).ID == MsgContainer.ID]
+    assert len(containers) == 1, f"expected one container, got {len(bodies)} sends"
+    inner = TLObject.read(_BytesIO(containers[0])).messages
+    assert len(inner) == 3
+    assert [m.body.ID for m in inner] == [raw.functions.Ping.ID] * 3
+
+
+async def test_media_sessions_bypass_batching(monkeypatch):
+    clock = _clock(monkeypatch)
+    s, bodies = _container_session(monkeypatch, clock, is_media=True)
+    monkeypatch.setattr(Session, "MSG_BATCH", True)
+
+    await s.send(raw.functions.Ping(ping_id=1), wait_response=False)
+    await s.send(raw.functions.Ping(ping_id=2), wait_response=False)
+    await asyncio.sleep(0.05)
+
+    containers = [b for b in bodies if TLObject.read(_BytesIO(b)).ID == MsgContainer.ID]
+    assert containers == [], "media sessions must send every part on its own packet"
+    assert len(bodies) == 2
+
+
+async def test_a_big_message_flushes_the_pending_batch_first(monkeypatch):
+    clock = _clock(monkeypatch)
+    s, bodies = _container_session(monkeypatch, clock)
+    monkeypatch.setattr(Session, "MSG_BATCH", True)
+    monkeypatch.setattr(Session, "BATCH_MAX_BYTES", 64)
+
+    await s.send(raw.functions.Ping(ping_id=1), wait_response=False)
+
+    class _Big:
+        QUALNAME = "functions.test.Big"
+
+        def write(self):
+            return b"\x00" * 200
+
+    await s.send(_Big(), wait_response=False)
+    await asyncio.sleep(0.05)
+
+    ids = [int.from_bytes(b[:4], "little") for b in bodies]
+    # first the container with the ping, then the big message alone
+    assert ids[0] == MsgContainer.ID and ids[1] == 0
+
+
+async def test_batched_wait_response_still_resolves(monkeypatch):
+    clock = _clock(monkeypatch)
+    s, bodies = _container_session(monkeypatch, clock)
+    monkeypatch.setattr(Session, "MSG_BATCH", True)
+    monkeypatch.setattr(Session, "BATCH_FLUSH_MIN_MS", 1.0)
+    monkeypatch.setattr(Session, "BATCH_FLUSH_MAX_MS", 2.0)
+
+    from tests.test_session import feed, server_msg_id
+    import itertools as _it
+    ids = _it.count()
+
+    def answer(constructor, msg_id):
+        if constructor == raw.functions.Ping.ID:
+            return raw.types.Pong(msg_id=msg_id, ping_id=1)
+
+    s.connection.answer = answer
+
+    pong = await s.send(raw.functions.Ping(ping_id=9), wait_response=True, timeout=5)
+    assert isinstance(pong, raw.types.Pong)
+
+
+async def test_batching_disabled_sends_each_message(monkeypatch):
+    clock = _clock(monkeypatch)
+    s, bodies = _container_session(monkeypatch, clock)
+    monkeypatch.setattr(Session, "MSG_BATCH", False)
+
+    await s.send(raw.functions.Ping(ping_id=1), wait_response=False)
+    await s.send(raw.functions.Ping(ping_id=2), wait_response=False)
+    await asyncio.sleep(0.05)
+
+    containers = [b for b in bodies if TLObject.read(_BytesIO(b)).ID == MsgContainer.ID]
+    assert containers == [] and len(bodies) == 2

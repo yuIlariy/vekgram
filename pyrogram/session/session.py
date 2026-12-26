@@ -121,6 +121,14 @@ class Session:
     # do, so packet lengths carry no plaintext signal); VEKGRAM_MSG_PADDING=0 keeps
     # the backend's minimum-alignment padding instead
     MSG_PADDING = env_flag("VEKGRAM_MSG_PADDING", True)
+    # Small control messages on non-media sessions are coalesced into one
+    # msg_container flushed after a random 5-30 ms (tdesktop coalesces the same
+    # way); media/CDN sessions and big payloads bypass batching entirely.
+    MSG_BATCH = env_flag("VEKGRAM_MSG_BATCH", True)
+    BATCH_MAX_BYTES = int(os.environ.get("VEKGRAM_BATCH_MAX_BYTES", 4096))
+    BATCH_MAX_MSGS = int(os.environ.get("VEKGRAM_BATCH_MAX_MSGS", 16))
+    BATCH_FLUSH_MIN_MS = float(os.environ.get("VEKGRAM_BATCH_FLUSH_MIN_MS", 5))
+    BATCH_FLUSH_MAX_MS = float(os.environ.get("VEKGRAM_BATCH_FLUSH_MAX_MS", 30))
     MEDIA_PING_INTERVAL = int(os.environ.get("VEKGRAM_MEDIA_PING_INTERVAL", 30))
     STORED_MSG_IDS_MAX_SIZE = 1000 * 2
     MAX_SKEW_AHEAD = 30
@@ -198,6 +206,10 @@ class Session:
         self._flood_warned = False
         # identical small queries in flight at once share one task (S6 coalescing)
         self._inflight = {}
+        # pending container batch for small non-media messages (S7 batching)
+        self._batch_buf = []
+        self._batch_lock = asyncio.Lock()
+        self._batch_flush_task = None
         self._backoff_until = 0.0
         self._backoff_gate = asyncio.Lock()
         self._backoff_warned = False
@@ -480,6 +492,8 @@ class Session:
         self._backoff_until = 0.0
         self._backoff_warned = False
         self._inflight = {}
+        self._batch_buf = []
+        self._batch_flush_task = None
 
         if self.connection:
             await self.connection.close()
@@ -495,6 +509,15 @@ class Session:
         log.info("Session stopped")
 
     def _fail_pending(self, value=ConnectionLost):
+        # a still-buffered container batch must fail its waiters too
+        for m, _ in self._batch_buf:
+            r = self.results.get(m.msg_id)
+            if r is not None and r.value is None:
+                r.value = value
+                r.event.set()
+
+        self._batch_buf = []
+
         for result in self.results.values():
             if result.value is None:
                 result.value = value
@@ -1000,6 +1023,67 @@ class Session:
         log.info("Connection lost; reconnecting in %.1fs", delay)
         await asyncio.sleep(delay)
 
+    def _batchable(self, serialized: bytes) -> bool:
+        """Whether this message may join the pending container batch.
+
+        Media/CDN sessions carry bulk parts and bypass coalescing (tdesktop
+        does the same for file-transfer connections); anything big goes out
+        on its own immediately.
+        """
+        if not Session.MSG_BATCH:
+            return False
+
+        if self.is_media or self.is_cdn:
+            return False
+
+        return len(serialized) <= Session.BATCH_MAX_BYTES
+
+    async def _flush_batch_later(self, delay: float) -> None:
+        await asyncio.sleep(delay)
+        await self._flush_batch()
+
+    async def _flush_batch(self) -> None:
+        """Send the pending container batch as one msg_container message.
+
+        A failed flush pushes the error into every buffered result, so each
+        waiter sees it exactly as if its own send had failed.
+        """
+        async with self._batch_lock:
+            batch = self._batch_buf
+            self._batch_buf = []
+            self._batch_flush_task = None
+
+        if not batch:
+            return
+
+        container = MsgContainer([m for m, _ in batch])
+        serialized = container.write()
+
+        try:
+            outer = self.msg_factory(container, len(serialized))
+
+            if len(serialized) <= Session.INLINE_CRYPTO_MAX:
+                payload = _pack_message(
+                    outer.msg_id, outer.seq_no, serialized,
+                    self._current_salt(), self.session_id, self.auth_key, self.auth_key_id,
+                )
+            else:
+                payload = await asyncio.get_running_loop().run_in_executor(
+                    self.connection.protocol.crypto_executor,
+                    _pack_message, outer.msg_id, outer.seq_no, serialized,
+                    self._current_salt(), self.session_id, self.auth_key, self.auth_key_id,
+                )
+
+            await asyncio.wait_for(
+                self.connection.send(payload), timeout=self.WAIT_TIMEOUT
+            )
+        except BaseException as e:
+            for m, _ in batch:
+                r = self.results.get(m.msg_id)
+                if r is not None:
+                    r.value = e
+                    r.event.set()
+
     async def send(self, data: TLObject, wait_response: bool = True, timeout: float = WAIT_TIMEOUT,
                    retry: int = 0):
         if self.connection is None or self.connection.protocol is None:
@@ -1019,39 +1103,64 @@ class Session:
 
         delivered = False
 
-        try:
-            if len(serialized) <= Session.INLINE_CRYPTO_MAX:
-                payload = _pack_message(
-                    message.msg_id,
-                    message.seq_no,
-                    serialized,
-                    self._current_salt(),
-                    self.session_id,
-                    self.auth_key,
-                    self.auth_key_id
-                )
-            else:
-                payload = await asyncio.get_running_loop().run_in_executor(
-                    self.connection.protocol.crypto_executor,
-                    _pack_message,
-                    message.msg_id,
-                    message.seq_no,
-                    serialized,
-                    self._current_salt(),
-                    self.session_id,
-                    self.auth_key,
-                    self.auth_key_id
+        if self._batchable(serialized):
+            # buffer into the pending container; flushed within 5-30 ms by the
+            # timer task, immediately when the buffer is full, or before the next
+            # non-batchable message (ordering)
+            async with self._batch_lock:
+                self._batch_buf.append((message, serialized))
+                full = (
+                    len(self._batch_buf) >= Session.BATCH_MAX_MSGS
+                    or sum(len(s) for _, s in self._batch_buf) >= 4 * Session.BATCH_MAX_BYTES
                 )
 
-            try:
-                await asyncio.wait_for(self.connection.send(payload), timeout=timeout or self.WAIT_TIMEOUT)
-            except asyncio.TimeoutError:
-                raise TimeoutError("Request send timed out")
+                if not full and (self._batch_flush_task is None or self._batch_flush_task.done()):
+                    delay = random.uniform(Session.BATCH_FLUSH_MIN_MS, Session.BATCH_FLUSH_MAX_MS) / 1000
+                    self._batch_flush_task = asyncio.ensure_future(self._flush_batch_later(delay))
+
+            if full:
+                await self._flush_batch()
 
             delivered = True
-        finally:
-            if wait_response and not delivered:
-                self.results.pop(msg_id, None)
+        else:
+            # a big/media message goes out directly; anything still buffered
+            # must go first to preserve order
+            if self._batch_buf:
+                await self._flush_batch()
+
+            try:
+                if len(serialized) <= Session.INLINE_CRYPTO_MAX:
+                    payload = _pack_message(
+                        message.msg_id,
+                        message.seq_no,
+                        serialized,
+                        self._current_salt(),
+                        self.session_id,
+                        self.auth_key,
+                        self.auth_key_id
+                    )
+                else:
+                    payload = await asyncio.get_running_loop().run_in_executor(
+                        self.connection.protocol.crypto_executor,
+                        _pack_message,
+                        message.msg_id,
+                        message.seq_no,
+                        serialized,
+                        self._current_salt(),
+                        self.session_id,
+                        self.auth_key,
+                        self.auth_key_id
+                    )
+
+                try:
+                    await asyncio.wait_for(self.connection.send(payload), timeout=timeout or self.WAIT_TIMEOUT)
+                except asyncio.TimeoutError:
+                    raise TimeoutError("Request send timed out")
+
+                delivered = True
+            finally:
+                if wait_response and not delivered:
+                    self.results.pop(msg_id, None)
 
         if wait_response:
             try:
