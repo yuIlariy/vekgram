@@ -51,9 +51,10 @@ transports and do not exist here.
 Rust crypto
 -----------
 
-AES-IGE and AES-CTR run in `WarpCrypto <https://github.com/rjriajul/WarpCrypto>`_, a Rust
-extension. It is a hard dependency, not an optional speedup — there is no pure-Python
-fallback to fall back to.
+AES-IGE and AES-CTR run in a Rust extension picked by install extra: `WarpCrypto
+<https://github.com/rjriajul/WarpCrypto>`_ with ``vekgram[fast]``, or SwiftCrypto with
+``vekgram[swift]``. One of the two is required — there is no pure-Python fallback to fall
+back to.
 
 Small payloads are encrypted **on the event loop**, not in the crypto thread pool. A 64-byte
 control packet costs 1.3 µs to pack and a thread hand-off costs about 110 µs — 85 times the
@@ -206,8 +207,10 @@ retries, and failed transfers. Aggregate snapshots across clients when measuring
 process. Progress callbacks remain the way to measure an individual file's live progress.
 
 Media and CDN pool sessions ping every ``VEKGRAM_MEDIA_PING_INTERVAL`` (30) seconds instead
-of every 5: a dozen pooled file connections do not need a 5 s keepalive each. The main session
-still pings every 5 s. CDN sessions are pooled per datacenter and reused across downloads
+of the main session's ``VEKGRAM_PING_INTERVAL`` (60): a dozen pooled file connections do not
+need a per-minute keepalive each, and the main session pings at the official clients' idle
+cadence — a ping is skipped entirely whenever traffic arrived within the interval, because a
+busy link is alive by definition. CDN sessions are pooled per datacenter and reused across downloads
 (each one costs a full auth-key handshake), and idle ones are reaped after
 ``VEKGRAM_MEDIA_SESSION_IDLE_TIMEOUT``. Dropped updates are counted on
 ``dispatcher.dropped_updates``; the handler queue size is ``VEKGRAM_UPDATE_QUEUE`` (1024).
@@ -278,7 +281,7 @@ Environment knobs
       - updates queued for handlers; drops counted in ``dropped_updates``
     * - ``VEKGRAM_MEDIA_PING_INTERVAL``
       - 30
-      - keepalive interval on media/CDN sessions (main session: 5 s)
+      - keepalive interval on media/CDN sessions (main session: ``VEKGRAM_PING_INTERVAL``, 60 s)
     * - ``VEKGRAM_INLINE_CRYPTO_MAX``
       - 32768
       - bytes encrypted on the event loop
@@ -306,6 +309,42 @@ Environment knobs
     * - ``VEKGRAM_MAX_LISTENERS``
       - 1000
       - outstanding listeners, process-wide
+    * - ``VEKGRAM_TRANSPORT``
+      - padded_o
+      - default TCP framing: abridged / intermediate / padded / full, each with an ``_o`` obfuscated2 variant (a proxy secret overrides this)
+    * - ``VEKGRAM_MSG_PADDING``
+      - 1
+      - random padding on outgoing messages, so packet length carries no plaintext signal
+    * - ``VEKGRAM_PING_INTERVAL``
+      - 60
+      - main-session keepalive seconds (skipped while the link is busy)
+    * - ``VEKGRAM_MAX_TRAFFIC_EXTENSIONS``
+      - 4
+      - how many times a result wait may extend while packets keep arriving
+    * - ``VEKGRAM_MSG_BATCH``
+      - 1
+      - batch small control messages into one msg_container (media/CDN sessions and big payloads bypass)
+    * - ``VEKGRAM_BATCH_MAX_BYTES`` / ``VEKGRAM_BATCH_MAX_MSGS``
+      - 4096 / 16
+      - batch size limits
+    * - ``VEKGRAM_BATCH_FLUSH_MIN_MS`` / ``VEKGRAM_BATCH_FLUSH_MAX_MS``
+      - 5 / 30
+      - random delay window before a batch is flushed
+    * - ``VEKGRAM_DC_SMALL_FILES`` / ``VEKGRAM_DC_LARGE_FILES``
+      - 4 / 2
+      - per-DC parallel file cap by size class (split at ``VEKGRAM_SMALL_FILE_BYTES``, 20 MiB)
+    * - ``VEKGRAM_THINK_TIME``
+      - 1
+      - random 0.2–1.0 s "think time" before every transfer starts
+    * - ``VEKGRAM_WORKLOAD_JITTER``
+      - 1
+      - rare heavy-tailed pause (3 % chance, exponential mean 3 s, capped 30 s) before transfers
+    * - ``VEKGRAM_POOL_JITTER``
+      - 1
+      - per-file transfer pool size varies by ±1
+    * - ``VEKGRAM_WIRE_PROFILE``
+      - 0
+      - record the wire-shape profile for ``wire_profile_summary()``
 
 Setting ``VEKGRAM_SOCKET_BUFFER`` at all disables kernel autotuning, which costs fixed memory
 per session and caps throughput on high-latency links. That is why the default is 0.
@@ -342,6 +381,58 @@ per-DC coordination of transient 5xx backoffs, clock resync on ``msg_id`` notifi
 and resend-only-on-resendable-codes handling, so a brief server hiccup backs off that DC
 without stampeding it — and without touching any other DC.
 
+Human-shaped wire behaviour
+---------------------------
+
+Timing jitter hides *when* a bot talks; the defaults below also hide *what* it looks like on
+the wire, matching the shape of a human-driven official client:
+
+- **Padded intermediate transport by default** (``VEKGRAM_TRANSPORT=padded_o``): every packet
+  is obfuscated2-wrapped and padded to a random multiple of 16 bytes, so neither content nor
+  length leaks — this is the framing official clients use. Plain ``abridged``/``intermediate``
+  remain available for debugging.
+- **Random message padding** (``VEKGRAM_MSG_PADDING=1``): every outgoing message gets a random
+  pad of up to 1 KiB (aligned), so the encrypted length no longer fingerprints the query.
+- **Human keepalive cadence** (``VEKGRAM_PING_INTERVAL=60``): one ping per minute when idle,
+  none while traffic flows — and a result wait extends while packets keep arriving
+  (``VEKGRAM_MAX_TRAFFIC_EXTENSIONS=4``), so a busy call is not mistaken for a dead one.
+- **One flood deadline per query** across all of the account's sessions on a DC: a FLOOD_WAIT
+  on one connection is honored by every session for that query, instead of each session
+  re-firing and stacking waits.
+- **Coalesced identical queries**: the same small in-flight RPC on one session is answered once
+  and shared (upload parts and large bodies are never coalesced).
+- **Per-DC file fan-out caps** (``VEKGRAM_DC_SMALL_FILES=4``, ``VEKGRAM_DC_LARGE_FILES=2``,
+  split at ``VEKGRAM_SMALL_FILE_BYTES=20`` MiB): one DC streams at most 4 small or 2 large
+  files at once, like a human's client — not an unbounded herd.
+- **Think-time before every transfer** (``VEKGRAM_THINK_TIME=1``: 0.2–1.0 s), a rare
+  heavy-tailed pause (``VEKGRAM_WORKLOAD_JITTER=1``: 3 % chance, mean 3 s, capped 30 s), and
+  per-file pool sizes that vary by ±1 (``VEKGRAM_POOL_JITTER=1``).
+- **Batched control messages** (``VEKGRAM_MSG_BATCH=1``): small non-media RPCs within a random
+  5–30 ms window ride in one ``msg_container``, as real clients do; media/CDN sessions and
+  large payloads always bypass the batch so ordering is preserved.
+- **Aux accounts shard big files**: ``Client(..., aux_sources=[aux, ...])`` lets a heavy
+  download/upload also draw on extra accounts' media-session pools, while each account keeps
+  its own paced, human-like rate.
+
+Set ``VEKGRAM_WIRE_PROFILE=1`` to record the resulting shape and audit it against a human
+client's — ``app.wire_profile_summary()`` returns packet-size buckets, inter-packet gap
+buckets, keepalive intervals and per-DC file fan-out (current/peak):
+
+.. code-block:: python
+
+    from vekgram import Client
+
+    aux = Client("aux_account", api_id=API_ID, api_hash=API_HASH)
+    app = Client("renamer_bot", api_id=API_ID, api_hash=API_HASH, aux_sources=[aux])
+
+    await app.start()
+    await aux.start()
+    # ... run the renamer workload ...
+    print(app.wire_profile_summary())   # None unless VEKGRAM_WIRE_PROFILE=1
+
+All of the above are on by default (except the wire profile, which is opt-in) and each can be
+disabled with its ``VEKGRAM_*`` variable set to 0.
+
 Connection stability
 --------------------
 
@@ -353,8 +444,9 @@ close and, from pooled sessions, a synchronized reconnect storm. From there the 
 restarts with exponential, jittered backoff (up to ``Session.MAX_RETRIES`` attempts), the
 clock is resynced from any ``msg_id`` notification, only resendable bad-message codes are
 resent, and a per-DC gate coordinates 5xx backoffs so one DC's hiccup never touches another.
-Keepalive pings run every 5 s on the main session (30 s on media/CDN pool sessions) with ±20 %
-drift, so idle connections stay alive without ticking like a metronome.
+Keepalive pings run every ``VEKGRAM_PING_INTERVAL`` (60 s) on the main session (30 s on
+media/CDN pool sessions) with ±20 % drift, and are skipped while the link is busy, so idle
+connections stay alive without ticking like a metronome.
 
 Parallel transfers and busy datacentres
 ---------------------------------------
