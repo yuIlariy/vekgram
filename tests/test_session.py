@@ -446,7 +446,7 @@ async def test_send_hand_packs_upload_parts_and_declares_their_real_length(
 
     packed = []
     monkeypatch.setattr(
-        "pyrogram.session.session.warpcrypto.pack_message",
+        "pyrogram.session.session._pack_message",
         lambda msg_id, seq_no, serialized, *rest: packed.append(bytes(serialized)) or b"p",
     )
 
@@ -1502,7 +1502,7 @@ def salt_session(monkeypatch, clock):
 
         return b"p"
 
-    monkeypatch.setattr(session_mod.warpcrypto, "pack_message", pack)
+    monkeypatch.setattr(session_mod, "_pack_message", pack)
 
     return s, sent
 

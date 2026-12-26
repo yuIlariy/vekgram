@@ -28,6 +28,8 @@ from hashlib import sha1
 from io import BytesIO
 from typing import Optional
 
+from pyrogram.crypto import mtproto
+from pyrogram.env import env_flag
 from pyrogram.crypto.backend import warpcrypto
 
 import pyrogram
@@ -69,6 +71,18 @@ def _serialize_file_part(data: TLObject) -> Optional[bytes]:
     return b"".join((header, prefix, data.bytes, bytes(padding)))
 
 
+def _pack_message(msg_id, seq_no, body, salt, session_id, auth_key, auth_key_id):
+    """Pack one outgoing message, with random 12..1024 padding unless disabled."""
+    if Session.MSG_PADDING:
+        return mtproto.pack_message_padded(
+            msg_id, seq_no, body, salt, session_id, auth_key, auth_key_id
+        )
+
+    return warpcrypto.pack_message(
+        msg_id, seq_no, body, salt, session_id, auth_key, auth_key_id
+    )
+
+
 def flood_wait_jitter(amount: float) -> float:
     # Requests that all hit the same FLOOD_WAIT and all sleep exactly `amount`
     # re-fire as one synchronized burst, which is what invites the next flood;
@@ -95,6 +109,10 @@ class Session:
     KEY_REJECTIONS = int(os.environ.get("VEKGRAM_KEY_REJECTIONS", 3))
     ACKS_THRESHOLD = 10
     PING_INTERVAL = 5
+    # MTProto 2.0 pads every message with 12..1024 random bytes (official clients
+    # do, so packet lengths carry no plaintext signal); VEKGRAM_MSG_PADDING=0 keeps
+    # the backend's minimum-alignment padding instead
+    MSG_PADDING = env_flag("VEKGRAM_MSG_PADDING", True)
     MEDIA_PING_INTERVAL = int(os.environ.get("VEKGRAM_MEDIA_PING_INTERVAL", 30))
     STORED_MSG_IDS_MAX_SIZE = 1000 * 2
     MAX_SKEW_AHEAD = 30
@@ -984,7 +1002,7 @@ class Session:
 
         try:
             if len(serialized) <= Session.INLINE_CRYPTO_MAX:
-                payload = warpcrypto.pack_message(
+                payload = _pack_message(
                     message.msg_id,
                     message.seq_no,
                     serialized,
@@ -996,7 +1014,7 @@ class Session:
             else:
                 payload = await asyncio.get_running_loop().run_in_executor(
                     self.connection.protocol.crypto_executor,
-                    warpcrypto.pack_message,
+                    _pack_message,
                     message.msg_id,
                     message.seq_no,
                     serialized,

@@ -77,8 +77,9 @@ from pyrogram.types import LinkPreviewOptions, ListenerRegistry, TermsOfService,
 from pyrogram.utils import ainput
 
 from .connection import Connection, Proxy
+from .connection.connection import default_transport
 from .connection.proxy import ProxyDict, normalize_proxy
-from .connection.transport import TCP, TCPAbridged
+from .connection.transport import TCP
 from .dispatcher import Dispatcher
 from .file_id import FileId, FileType, ThumbnailSource
 from .mime_types import mime_types
@@ -655,6 +656,15 @@ class Client(Methods):
             ee-prefixed - asks for random padding, and the transport that sends it is picked
             from the secret, so *proxy* is the only argument either scheme needs.
 
+        protocol_factory (``Type[TCP]``, *optional*):
+            Pass a custom TCP transport class for direct DC connections. Defaults to
+            obfuscated2-wrapped **padded intermediate** — the framing every official
+            client uses, so wire bytes look random and packet lengths carry no
+            plaintext signal. ``VEKGRAM_TRANSPORT`` picks another framing without
+            code changes: ``abridged``, ``intermediate``, ``padded``, ``full`` or any
+            of the ``*_o`` obfuscated2 variants (default ``padded_o``). A proxy secret
+            still overrides this, as before.
+
         test_mode (``bool``, *optional*):
             Enable or disable login to the test servers.
             Only applicable for new sessions and will be ignored in case previously created sessions are loaded.
@@ -944,7 +954,7 @@ class Client(Methods):
         fetch_stickers: Optional[bool] = True,
         init_connection_params: Optional[dict] = None,
         connection_factory: Type[Connection] = Connection,
-        protocol_factory: Type[TCP] = TCPAbridged,
+        protocol_factory: Optional[Type[TCP]] = None,
         loop: Optional[asyncio.AbstractEventLoop] = None,
         rate_limits: Optional[dict] = None,
         auto_no_updates: Optional[bool] = True
@@ -996,7 +1006,7 @@ class Client(Methods):
         self.fetch_stickers = fetch_stickers
         self.init_connection_params = init_connection_params
         self.connection_factory = connection_factory
-        self.protocol_factory = protocol_factory
+        self.protocol_factory = protocol_factory if protocol_factory is not None else default_transport()
 
         if isinstance(loop, asyncio.AbstractEventLoop):
             self.loop = loop
