@@ -178,7 +178,7 @@ async def test_media_sessions_ping_slower_than_main_session():
     media = Session(C(), 1, b"\x00" * 256, False, is_media=True)
     cdn = Session(C(), 1, b"\x00" * 256, False, is_cdn=True)
 
-    assert main.ping_interval == Session.PING_INTERVAL == 5
+    assert main.ping_interval == Session.PING_INTERVAL == 60
     assert media.ping_interval == Session.MEDIA_PING_INTERVAL == 30
     assert cdn.ping_interval == Session.MEDIA_PING_INTERVAL == 30
 

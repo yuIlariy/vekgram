@@ -107,3 +107,134 @@ def test_msg_padding_env_flag_parsing(monkeypatch):
     monkeypatch.setenv("VEKGRAM_MSG_PADDING", "maybe")
     with pytest.raises(ValueError, match="VEKGRAM_MSG_PADDING"):
         utils.env_flag("VEKGRAM_MSG_PADDING", True)
+
+
+# ------------------------------------------- S3+S9: human-like liveness
+
+import asyncio
+import time as _time
+
+from pyrogram import raw
+from pyrogram.session.session import Session
+from tests.test_session import (
+    MsgIdTimeOffsetDummyClient,
+    SaltConn,
+    _wait_until,
+    salt_session,
+    server_msg_id,
+)
+
+
+def _clock(monkeypatch):
+    from pyrogram.session.internals import msg_id as msg_id_mod
+
+    state = {"skew": 0.0, "real": _time.time(), "mono": 10_000.0}
+
+    class FakeTime:
+        @staticmethod
+        def time():
+            return state["real"] + state["skew"]
+
+        @staticmethod
+        def monotonic():
+            return state["mono"]
+
+    monkeypatch.setattr(msg_id_mod, "time", FakeTime)
+    monkeypatch.setattr(msg_id_mod._MsgIdGenerator, "time_offset", 0.0)
+    monkeypatch.setattr(msg_id_mod._MsgIdGenerator, "_last_msg_id", 0)
+    monkeypatch.setattr(msg_id_mod._MsgIdGenerator, "_base_wall", state["real"])
+    monkeypatch.setattr(msg_id_mod._MsgIdGenerator, "_base_mono", state["mono"])
+
+    return state
+
+
+def test_default_ping_interval_matches_official_clients(monkeypatch):
+    # TDLib's default PingInterval is 60 s; a 5 s metronome is a bot fingerprint
+    monkeypatch.delenv("VEKGRAM_PING_INTERVAL", raising=False)
+    monkeypatch.setattr(session_mod, "os", __import__("os"))  # keep real os; env was cleared
+
+    import importlib
+
+    importlib.reload(session_mod)
+    try:
+        assert session_mod.Session.PING_INTERVAL == 60.0
+    finally:
+        importlib.reload(session_mod)
+
+
+async def test_ping_is_skipped_while_the_link_is_busy(monkeypatch):
+    clock = _clock(monkeypatch)
+    s, sent = salt_session(monkeypatch, clock)
+    monkeypatch.setattr(Session, "PING_INTERVAL", 0.01)
+
+    async def keep_the_link_busy():
+        while True:
+            s.last_packet_received = _time.monotonic()
+            await asyncio.sleep(0.002)
+
+    busy = asyncio.ensure_future(keep_the_link_busy())
+    s.ping_task = asyncio.ensure_future(s.ping_worker())
+    try:
+        await _wait_until(lambda: len(sent) >= 3 or s.ping_task.done(), timeout=5)
+        await asyncio.sleep(0.05)
+    finally:
+        busy.cancel()
+        await asyncio.wait_for(s.stop(), timeout=5)
+
+    pings = [c for c, _ in sent if c == raw.functions.PingDelayDisconnect.ID]
+    assert pings == [], "a busy link must not be pinged - official clients skip keepalives on traffic"
+
+
+async def test_ping_fires_when_the_link_has_been_quiet(monkeypatch):
+    clock = _clock(monkeypatch)
+    s, sent = salt_session(monkeypatch, clock)
+    monkeypatch.setattr(Session, "PING_INTERVAL", 0.01)
+
+    s.last_packet_received = _time.monotonic() - 3600  # quiet for an hour
+
+    s.ping_task = asyncio.ensure_future(s.ping_worker())
+    try:
+        assert await _wait_until(
+            lambda: any(c == raw.functions.PingDelayDisconnect.ID for c, _ in sent), timeout=5
+        )
+    finally:
+        await asyncio.wait_for(s.stop(), timeout=5)
+
+
+async def test_a_response_queued_behind_traffic_does_not_time_out(monkeypatch):
+    clock = _clock(monkeypatch)
+    s, sent = salt_session(monkeypatch, clock)
+    s.connection.answer = lambda constructor, msg_id: None  # nothing ever answers
+
+    async def keep_the_link_busy():
+        # packets keep arriving while our request waits: proof of life
+        for _ in range(50):
+            s.last_packet_received = _time.monotonic()
+            await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(Session, "MAX_TRAFFIC_EXTENSIONS", 4)
+    busy = asyncio.ensure_future(keep_the_link_busy())
+    started = _time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            await s.send(raw.functions.Ping(ping_id=1), timeout=0.05)
+    finally:
+        busy.cancel()
+
+    elapsed = _time.monotonic() - started
+    # 0.05 s initial + up to 4 extensions while traffic flowed: clearly longer
+    # than the bare timeout, and it only timed out once the traffic stopped
+    assert elapsed > 0.05 * 3, f"expected extensions while traffic flowed, got {elapsed:.3f}s"
+
+
+async def test_a_quiet_link_still_times_out(monkeypatch):
+    clock = _clock(monkeypatch)
+    s, sent = salt_session(monkeypatch, clock)
+    s.connection.answer = lambda constructor, msg_id: None
+    s.last_packet_received = _time.monotonic() - 3600  # quiet: no extensions
+
+    started = _time.monotonic()
+    with pytest.raises(TimeoutError):
+        await s.send(raw.functions.Ping(ping_id=1), timeout=0.05)
+
+    assert _time.monotonic() - started < 0.5, "a silent link must still time out promptly"

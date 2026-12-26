@@ -108,7 +108,15 @@ class Session:
     MAX_RETRIES = 10
     KEY_REJECTIONS = int(os.environ.get("VEKGRAM_KEY_REJECTIONS", 3))
     ACKS_THRESHOLD = 10
-    PING_INTERVAL = 5
+    # Official clients keep the main connection alive with a ~60 s ping
+    # (TDLib's default PingInterval is 60 s + 15 s timeout; tdesktop pings
+    # RTT-based and only force-pings after 45 s idle). A 5 s metronome is a bot
+    # fingerprint, so 60 s is the default now; VEKGRAM_PING_INTERVAL overrides.
+    PING_INTERVAL = float(os.environ.get("VEKGRAM_PING_INTERVAL", 60))
+    # A request whose pong sits behind other traffic is extended instead of
+    # timing out, while packets keep arriving (tdlib SessionConnection resets
+    # liveness on ANY packet; tdesktop onReceivedSome) - at most this many times
+    MAX_TRAFFIC_EXTENSIONS = int(os.environ.get("VEKGRAM_MAX_TRAFFIC_EXTENSIONS", 4))
     # MTProto 2.0 pads every message with 12..1024 random bytes (official clients
     # do, so packet lengths carry no plaintext signal); VEKGRAM_MSG_PADDING=0 keeps
     # the backend's minimum-alignment padding instead
@@ -727,12 +735,20 @@ class Session:
             else:
                 break
 
+            # any received packet is proof of life (tdlib SessionConnection,
+            # tdesktop onReceivedSome): while traffic flows, skip the keepalive -
+            # a human client does not ping a connection that is busy
+            interval = self.ping_interval * random.uniform(0.8, 1.2)
+
             try:
-                await self.send(
-                    raw.functions.PingDelayDisconnect(
-                        ping_id=0, disconnect_delay=self.WAIT_TIMEOUT + 10
-                    ), False
-                )
+                if time.monotonic() - self.last_packet_received < interval:
+                    pass  # busy link: the ping would only add chatter
+                else:
+                    await self.send(
+                        raw.functions.PingDelayDisconnect(
+                            ping_id=0, disconnect_delay=self.WAIT_TIMEOUT + 10
+                        ), False
+                    )
 
                 await self.flush_acks()
             except (OSError, TimeoutError, RPCError):
@@ -1037,7 +1053,33 @@ class Session:
         if wait_response:
             try:
                 try:
-                    await asyncio.wait_for(self.results[msg_id].event.wait(), timeout)
+                    # TDLib/Telegram Android semantics: a response queued behind
+                    # other packets must not time out while the link still delivers
+                    # (gotd/td#1861, tdesktop onReceivedSome) - extend the deadline
+                    # once per burst of received packets, capped
+                    mark = self.last_packet_received
+                    deadline = time.monotonic() + timeout
+                    extensions = 0
+
+                    while True:
+                        remaining = deadline - time.monotonic()
+
+                        if remaining <= 0:
+                            break
+
+                        try:
+                            await asyncio.wait_for(self.results[msg_id].event.wait(), remaining)
+                            break
+                        except asyncio.TimeoutError:
+                            if (
+                                self.last_packet_received > mark
+                                and extensions < Session.MAX_TRAFFIC_EXTENSIONS
+                            ):
+                                mark = self.last_packet_received
+                                extensions += 1
+                                deadline = time.monotonic() + timeout
+                            else:
+                                break
                 except asyncio.TimeoutError:
                     pass
             finally:
