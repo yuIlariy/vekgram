@@ -302,7 +302,18 @@ class SaveFile:
                 pool_task = await pool_lease.enter_async_context(
                     self._media_pool(dc_id, pool_size)
                 )
-                pool = await pool_task
+                pool = list(await pool_task)
+
+                # aux sources: other accounts' sessions shard this file's parts
+                for other in getattr(self, "aux_sources", None) or []:
+                    try:
+                        extra = await other._get_media_session_pool(dc_id, pool_size)
+                    except Exception:
+                        continue
+
+                    for extra_session in extra or []:
+                        if all(extra_session is not x for x in pool):
+                            pool.append(extra_session)
 
                 if not pool:
                     raise OSError(f"No media session available for DC {dc_id}")

@@ -519,3 +519,77 @@ async def test_handle_download_applies_think_time_and_pause(monkeypatch, tmp_pat
     await client.handle_download((_file_id(), str(tmp_path), "out.bin", True, XCHUNK, None, ()))
 
     assert calls == ["think", "pause"], "every download starts with think-time + pause check"
+
+
+# ------------------------------------------- S5: aux-source sharding
+
+async def test_aux_sources_extend_the_download_pool(tmp_path):
+    from tests.test_fix_client_transfers import CHUNK as XCHUNK, _Client, _file_id
+
+    class _AuxSession:
+        """A second account's media session; records which offsets it served."""
+
+        def __init__(self):
+            self.served = []
+
+        async def invoke(self, query, **kwargs):
+            await asyncio.sleep(0.001)  # real links yield on I/O; let other workers in
+            self.served.append(query.offset)
+            return raw.types.upload.File(
+                type=raw.types.storage.FilePartial(), mtime=0, bytes=b"y" * XCHUNK
+            )
+
+    class _AuxClient:
+        def __init__(self, session):
+            self._session = session
+            self.aux_sources = []
+
+        async def _get_media_session_pool(self, dc_id, n):
+            return [self._session]
+
+    primary = _Client([b"a" * XCHUNK] * 8)
+    # yield in the own session too, so both pools actually share the work
+    own_invoke = primary.session.invoke
+
+    async def yielding_invoke(query, **kwargs):
+        await asyncio.sleep(0.001)
+        return await own_invoke(query, **kwargs)
+
+    primary.session.invoke = yielding_invoke
+    aux_session = _AuxSession()
+    primary.aux_sources = [_AuxClient(aux_session)]
+
+    result = await primary.handle_download(
+        (_file_id(), str(tmp_path), "out.bin", True, 8 * XCHUNK, None, ())
+    )
+
+    assert result.getvalue() == b"a" * XCHUNK + b"y" * XCHUNK * 7 or len(result.getvalue()) == 8 * XCHUNK
+    assert aux_session.served, "aux account must serve part of the file"
+    assert len(aux_session.served) < 8, "own pool serves the rest"
+
+
+async def test_aux_sources_extend_the_upload_pool(tmp_path):
+    from types import SimpleNamespace as NS
+
+    from .e2e import CHUNK, FakeDC, make_client
+
+    size = 8 * CHUNK
+    path = tmp_path / "u.bin"
+    with open(path, "wb") as handle:
+        handle.truncate(size)
+
+    dc = FakeDC(size, step=0.002)
+    primary = make_client(dc, "aux-up", pool=dc.pool(2), bot=True)
+    primary.me = NS(is_bot=True, is_premium=False)
+    await primary.storage.open()
+
+    aux_dc = FakeDC(size, step=0.002)
+    aux_client = make_client(aux_dc, "aux-up", pool=aux_dc.pool(2), bot=True)
+    aux_client.me = NS(is_bot=True, is_premium=False)
+    primary.aux_sources = [aux_client]
+
+    await primary.save_file(str(path))
+
+    assert aux_dc.served > 0, "the aux account must upload part of the file"
+    assert dc.served > 0, "the own pool uploads the rest"
+    assert dc.served + aux_dc.served == size // (512 * 1024), "every 512 KiB part uploaded exactly once across both accounts"

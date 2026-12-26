@@ -418,6 +418,19 @@ def write_at(fd: int, data: bytes, offset: int) -> None:
             view = view[os.write(fd, view):]
 
 
+class _as_task:
+    """Awaitable wrapper around an already-computed value (for pool lists)."""
+
+    def __init__(self, value):
+        self._value = value
+
+    def __await__(self):
+        async def _coro():
+            return self._value
+
+        return _coro().__await__()
+
+
 def open_download_file(directory: str, path: str, size: int) -> BinaryIO:
     """Create *directory* and open the temporary download file *path*, pre-sized to *size*.
 
@@ -957,6 +970,7 @@ class Client(Methods):
         protocol_factory: Optional[Type[TCP]] = None,
         loop: Optional[asyncio.AbstractEventLoop] = None,
         rate_limits: Optional[dict] = None,
+        aux_sources: Optional[list] = None,
         auto_no_updates: Optional[bool] = True
     ):
         super().__init__()
@@ -992,6 +1006,9 @@ class Client(Methods):
         self.sleep_threshold = sleep_threshold
         self.hide_password = hide_password
         self.max_concurrent_transmissions = max_concurrent_transmissions
+        # extra clients (e.g. other bots) whose media sessions shard big
+        # transfers alongside this one - see get_file/save_file
+        self.aux_sources = list(aux_sources) if aux_sources else []
         self.max_message_cache_size = max_message_cache_size
         self.max_listeners = max_listeners
         self.listener_timeout = listener_timeout
@@ -2402,6 +2419,8 @@ class Client(Methods):
                 pool_size = pool_size_jitter(min(dl_pool_size, total_chunks))
                 needs_pool = min(total, total_chunks) > 1
                 _paced_early = _is_bot or not _is_premium
+                pool_has_aux = False
+
                 if needs_pool:
                     if _paced_early:
                         # leave the sessions already demanded by transfers that
@@ -2412,6 +2431,20 @@ class Client(Methods):
                     pool_task = await pool_lease.enter_async_context(
                         self._media_pool(dc_id, pool_size)
                     )
+
+                    # aux sources: other accounts shard the same file's parts, so
+                    # each account runs a modest per-session rate (human-like)
+                    # while the aggregate throughput scales with the account count
+                    for other in getattr(self, "aux_sources", None) or []:
+                        try:
+                            extra = await other._get_media_session_pool(dc_id, pool_size)
+                        except Exception:
+                            continue
+
+                        for extra_session in extra or []:
+                            if all(extra_session is not x for x in await pool_task):
+                                pool_task = _as_task(list(await pool_task) + [extra_session])
+                                pool_has_aux = True
 
                 session = await self.get_session(dc_id, is_media=True)
 
@@ -2630,7 +2663,7 @@ class Client(Methods):
 
                     pool = await pool_task
 
-                    if _paced:
+                    if _paced and not pool_has_aux:
                         pool = pool[:dl_pool_size]
 
                     n_sessions = len(pool)
