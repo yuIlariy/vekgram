@@ -296,6 +296,12 @@ class SaveFile:
             # go to the home DC, so this is effectively per-client too)
             dc_slot = self._dc_file_slot(dc_id, file_size)
             await dc_slot.acquire()
+
+            _wp = getattr(self, "wire_profile", None)
+            _kind = "large" if file_size > self.small_file_bytes else "small"
+
+            if _wp is not None:
+                _wp.record_dc_file(dc_id, _kind, +1)
             pool_lease = contextlib.AsyncExitStack()
 
             try:
@@ -335,6 +341,10 @@ class SaveFile:
                 ]
             except BaseException:
                 dc_slot.release()
+
+                if _wp is not None:
+                    _wp.record_dc_file(dc_id, _kind, -1)
+
                 await pool_lease.aclose()
                 raise
 
@@ -505,6 +515,9 @@ class SaveFile:
                 budget.release_all()
                 await pool_lease.aclose()
                 dc_slot.release()
+
+                if _wp is not None:
+                    _wp.record_dc_file(dc_id, _kind, -1)
 
                 if isinstance(path, (str, os.PathLike)):
                     fp.close()

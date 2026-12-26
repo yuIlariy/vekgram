@@ -329,3 +329,61 @@ def pool_size_jitter(n: int) -> int:
         return n
 
     return max(1, n + random.randint(-1, 1))
+
+
+class WireProfile:
+    """Per-account wire-shape profile: proves the camouflage, or flags drift.
+
+    Enabled with VEKGRAM_WIRE_PROFILE=1. Records outbound packet-size buckets,
+    inter-packet gap buckets, keepalive times and per-DC file fan-out, so a
+    renamer bot can diff its traffic against a human client's shape.
+    """
+
+    SIZE_BUCKETS = (64, 256, 1024, 4096, 16384, 65536, 262144, 1048576)
+    GAP_BUCKETS = (0.001, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 30.0)
+
+    def __init__(self):
+        import collections
+
+        self.packets = collections.Counter()
+        self.gaps = collections.Counter()
+        self.pings = []
+        self.dc_files = {}
+        self.started = time.monotonic()
+
+    @staticmethod
+    def _bucket(value, bounds):
+        for bound in bounds:
+            if value <= bound:
+                return bound
+
+        return float("inf")
+
+    def record_packet(self, size: int) -> None:
+        self.packets[self._bucket(size, self.SIZE_BUCKETS)] += 1
+
+    def record_gap(self, dt: float) -> None:
+        self.gaps[self._bucket(dt, self.GAP_BUCKETS)] += 1
+
+    def record_ping(self) -> None:
+        self.pings.append(time.monotonic())
+
+    def record_dc_file(self, dc_id: int, kind: str, delta: int) -> None:
+        entry = self.dc_files.setdefault((dc_id, kind), {"current": 0, "peak": 0})
+        entry["current"] += delta
+        entry["peak"] = max(entry["peak"], entry["current"])
+
+    def summary(self) -> dict:
+        now = time.monotonic()
+        pings = self.pings
+        intervals = [b - a for a, b in zip(pings, pings[1:])]
+
+        return {
+            "uptime_s": round(now - self.started, 1),
+            "packets_by_size": {str(k): v for k, v in sorted(self.packets.items(), key=lambda kv: (kv[0] is float("inf"), kv[0]))},
+            "gaps_by_s": {str(k): v for k, v in sorted(self.gaps.items(), key=lambda kv: (kv[0] is float("inf"), kv[0]))},
+            "ping_count": len(pings),
+            "ping_interval_min_s": round(min(intervals), 3) if intervals else None,
+            "ping_interval_max_s": round(max(intervals), 3) if intervals else None,
+            "dc_file_fanout": {f"dc{dc}/{kind}": v for (dc, kind), v in sorted(self.dc_files.items())},
+        }

@@ -734,3 +734,68 @@ async def test_batching_disabled_sends_each_message(monkeypatch):
 
     containers = [b for b in bodies if TLObject.read(_BytesIO(b)).ID == MsgContainer.ID]
     assert containers == [] and len(bodies) == 2
+
+
+# ------------------------------------------- S10: wire-shape profile
+
+from pyrogram.methods.rate_limiter import WireProfile
+
+
+def test_wire_profile_off_by_default():
+    client = pyrogram.Client("wp-off", api_id=1, api_hash="x", in_memory=True)
+    assert client.wire_profile is None
+    assert client.wire_profile_summary() is None
+
+
+def test_wire_profile_buckets_and_summary():
+    wp = WireProfile()
+    wp.record_packet(100)
+    wp.record_packet(100)
+    wp.record_packet(70000)
+    wp.record_packet(2_000_000)
+    wp.record_gap(0.02)
+    wp.record_gap(2.0)
+    wp.record_ping()
+    wp.record_ping()
+    wp.record_dc_file(2, "small", +1)
+    wp.record_dc_file(2, "small", +1)
+    wp.record_dc_file(2, "small", -1)
+
+    summary = wp.summary()
+    assert summary["packets_by_size"]["256"] == 2
+    assert summary["packets_by_size"]["262144"] == 1, "70000 bytes lands in the 262144 bucket"
+    assert summary["packets_by_size"]["inf"] == 1, "above the largest bound the bucket is inf"
+    assert summary["gaps_by_s"]["0.05"] == 1
+    assert summary["gaps_by_s"]["5.0"] == 1
+    assert summary["ping_count"] == 2
+    assert summary["ping_interval_min_s"] is not None
+    assert summary["dc_file_fanout"]["dc2/small"] == {"current": 1, "peak": 2}
+
+
+async def test_session_send_records_packets_and_gaps(monkeypatch):
+    clock = _clock(monkeypatch)
+    s, _ = salt_session(monkeypatch, clock)
+    s.is_started.set()
+
+    wp = WireProfile()
+    s.client = SimpleNamespace(name="t", wire_profile=wp)
+
+    await s.send(raw.functions.Ping(ping_id=1), wait_response=False)
+    await asyncio.sleep(0.01)
+    await s.send(raw.functions.Ping(ping_id=2), wait_response=False)
+
+    assert sum(wp.packets.values()) == 2
+    assert sum(wp.gaps.values()) == 1, "the first send has no gap to record"
+
+
+async def test_download_records_dc_fanout(tmp_path):
+    from tests.test_fix_client_transfers import CHUNK as XCHUNK, _Client, _file_id
+
+    client = _Client([b"a" * XCHUNK])
+    wp = WireProfile()
+    client.wire_profile = wp
+
+    await client.handle_download((_file_id(), str(tmp_path), "out.bin", True, XCHUNK, None, ()))
+
+    entry = wp.dc_files[(2, "small")]
+    assert entry == {"current": 0, "peak": 1}, "fan-out peaks at 1 during the transfer and returns to 0"

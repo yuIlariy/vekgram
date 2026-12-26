@@ -210,6 +210,7 @@ class Session:
         self._batch_buf = []
         self._batch_lock = asyncio.Lock()
         self._batch_flush_task = None
+        self._last_wire_send = 0.0
         self._backoff_until = 0.0
         self._backoff_gate = asyncio.Lock()
         self._backoff_warned = False
@@ -770,6 +771,9 @@ class Session:
                 if time.monotonic() - self.last_packet_received < interval:
                     pass  # busy link: the ping would only add chatter
                 else:
+                    if getattr(self.client, "wire_profile", None) is not None:
+                        self.client.wire_profile.record_ping()
+
                     await self.send(
                         raw.functions.PingDelayDisconnect(
                             ping_id=0, disconnect_delay=self.WAIT_TIMEOUT + 10
@@ -1023,6 +1027,20 @@ class Session:
         log.info("Connection lost; reconnecting in %.1fs", delay)
         await asyncio.sleep(delay)
 
+    def _record_wire(self, size: int) -> None:
+        wp = getattr(self.client, "wire_profile", None)
+
+        if wp is None:
+            return
+
+        now = time.monotonic()
+
+        if self._last_wire_send:
+            wp.record_gap(now - self._last_wire_send)
+
+        self._last_wire_send = now
+        wp.record_packet(size)
+
     def _batchable(self, serialized: bytes) -> bool:
         """Whether this message may join the pending container batch.
 
@@ -1073,6 +1091,8 @@ class Session:
                     _pack_message, outer.msg_id, outer.seq_no, serialized,
                     self._current_salt(), self.session_id, self.auth_key, self.auth_key_id,
                 )
+
+            self._record_wire(len(payload))
 
             await asyncio.wait_for(
                 self.connection.send(payload), timeout=self.WAIT_TIMEOUT
@@ -1151,6 +1171,8 @@ class Session:
                         self.auth_key,
                         self.auth_key_id
                     )
+
+                self._record_wire(len(payload))
 
                 try:
                     await asyncio.wait_for(self.connection.send(payload), timeout=timeout or self.WAIT_TIMEOUT)

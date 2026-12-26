@@ -67,6 +67,7 @@ class FakeClient:
     _media_pool = pyrogram.Client._media_pool
     executor = None
     _dc_file_slot = pyrogram.Client._dc_file_slot
+    wire_profile = None
     dc_small_file_cap = 4
     dc_large_file_cap = 2
     small_file_bytes = 20 * 1024 * 1024

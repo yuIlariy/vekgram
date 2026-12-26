@@ -68,7 +68,8 @@ from pyrogram.errors import (
 )
 from pyrogram.handlers.handler import Handler
 from pyrogram.methods import Methods
-from pyrogram.methods.rate_limiter import AdaptiveBucket, FloodWaitGate, TokenBucket, pool_size_jitter, think_time, workload_pause
+from pyrogram.methods.rate_limiter import AdaptiveBucket, FloodWaitGate, TokenBucket, WireProfile, pool_size_jitter, think_time, workload_pause
+from pyrogram.env import env_flag
 from pyrogram.qrlogin import QRLogin
 from pyrogram.session import Auth, Session
 from pyrogram.session.session import flood_wait_jitter
@@ -678,6 +679,12 @@ class Client(Methods):
             of the ``*_o`` obfuscated2 variants (default ``padded_o``). A proxy secret
             still overrides this, as before.
 
+        aux_sources (``list``, *optional*):
+            Other started :obj:`Client` instances (extra accounts) whose media sessions
+            big transfers may shard across, e.g. ``aux_sources=[aux]``. Each account keeps
+            its own human-like per-session rate; the main account's paced pool is never
+            diluted by the aux sessions. Used for heavy download/upload workloads.
+
         test_mode (``bool``, *optional*):
             Enable or disable login to the test servers.
             Only applicable for new sessions and will be ignored in case previously created sessions are loaded.
@@ -1110,6 +1117,8 @@ class Client(Methods):
         self.dc_large_file_cap = int(os.environ.get("VEKGRAM_DC_LARGE_FILES", 2))
         self.small_file_bytes = int(os.environ.get("VEKGRAM_SMALL_FILE_BYTES", 20 * 1024 * 1024))
         self._dc_file_slots = {}
+        # wire-shape profile (VEKGRAM_WIRE_PROFILE=1): packet/gap/ping/fan-out stats
+        self.wire_profile = WireProfile() if env_flag("VEKGRAM_WIRE_PROFILE", False) else None
 
         self._session_creation_gate = asyncio.Semaphore(4)
 
@@ -2245,17 +2254,28 @@ class Client(Methods):
 
         try:
             # cap how many files stream from this DC at once, by size class
-            async with self._dc_file_slot(file_id.dc_id, file_size):
-                # closed here and not whenever the generator is collected: a write that
-                # fails mid-download would otherwise keep the transfer slot and its
-                # read-ahead running past the error
-                async with contextlib.aclosing(
-                    self.get_file(file_id, file_size, 0, 0, progress, progress_args, priority=priority, _write_file=None if in_memory else file, _resume=resume_offsets, _record=None if in_memory else _record, _written=None if in_memory else written)
-                ) as chunks:
-                    async for chunk in chunks:
-                        if in_memory:
-                            file.write(chunk)
-                            written[0] += len(chunk)
+            _slot = self._dc_file_slot(file_id.dc_id, file_size)
+            _wp = self.wire_profile
+            _kind = "large" if file_size > self.small_file_bytes else "small"
+
+            if _wp is not None:
+                _wp.record_dc_file(file_id.dc_id, _kind, +1)
+
+            try:
+                async with _slot:
+                    # closed here and not whenever the generator is collected: a write that
+                    # fails mid-download would otherwise keep the transfer slot and its
+                    # read-ahead running past the error
+                    async with contextlib.aclosing(
+                        self.get_file(file_id, file_size, 0, 0, progress, progress_args, priority=priority, _write_file=None if in_memory else file, _resume=resume_offsets, _record=None if in_memory else _record, _written=None if in_memory else written)
+                    ) as chunks:
+                        async for chunk in chunks:
+                            if in_memory:
+                                file.write(chunk)
+                                written[0] += len(chunk)
+            finally:
+                if _wp is not None:
+                    _wp.record_dc_file(file_id.dc_id, _kind, -1)
 
             if 0 < file_size and written[0] < file_size:
                 raise IncompleteDownload(file_size, written[0])
@@ -3516,6 +3536,16 @@ class Client(Methods):
 
     def _transfer_server_error_gate(self, dc_id: int) -> FloodWaitGate:
         return transfer_server_error_gate(self, dc_id)
+
+    def wire_profile_summary(self) -> Optional[dict]:
+        """The wire-shape profile recorded so far, or None when VEKGRAM_WIRE_PROFILE is off.
+
+        Returns:
+            A dict with outbound packet-size buckets, inter-packet gap buckets,
+            keepalive count/intervals and per-DC file fan-out (current/peak), or
+            None when the profile is disabled.
+        """
+        return self.wire_profile.summary() if self.wire_profile is not None else None
 
     def _dc_file_slot(self, dc_id: int, file_size: int) -> asyncio.Semaphore:
         """Per-DC semaphore capping how many files of one size class stream in
