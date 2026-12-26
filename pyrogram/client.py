@@ -68,7 +68,7 @@ from pyrogram.errors import (
 )
 from pyrogram.handlers.handler import Handler
 from pyrogram.methods import Methods
-from pyrogram.methods.rate_limiter import AdaptiveBucket, FloodWaitGate, TokenBucket
+from pyrogram.methods.rate_limiter import AdaptiveBucket, FloodWaitGate, TokenBucket, pool_size_jitter, think_time, workload_pause
 from pyrogram.qrlogin import QRLogin
 from pyrogram.session import Auth, Session
 from pyrogram.session.session import flood_wait_jitter
@@ -2161,6 +2161,10 @@ class Client(Methods):
         resume_offsets = None
         record_fd = None
 
+        # human-like workload jitter: a short think-time, plus a rare heavy
+        # pause between files - only ever adds delay, never speeds anything up
+        await asyncio.sleep(think_time() + workload_pause())
+
         if not in_memory:
             directory = resolve_download_dir(directory)
             temp_file_path = os.path.abspath(re.sub("\\\\", "/", os.path.join(directory, file_name))) + ".temp"
@@ -2394,7 +2398,8 @@ class Client(Methods):
                 )
 
                 total_chunks = math.ceil((file_size - offset_bytes) / chunk_size)
-                pool_size = min(dl_pool_size, total_chunks)
+                # vary the per-file pool by ±1: exact pool sizes are a fingerprint
+                pool_size = pool_size_jitter(min(dl_pool_size, total_chunks))
                 needs_pool = min(total, total_chunks) > 1
                 _paced_early = _is_bot or not _is_premium
                 if needs_pool:

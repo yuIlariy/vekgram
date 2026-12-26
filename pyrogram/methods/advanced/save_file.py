@@ -33,7 +33,7 @@ from pyrogram import StopTransmission
 from pyrogram import raw
 from pyrogram import utils
 from pyrogram.errors import RPCError, Flood
-from pyrogram.methods.rate_limiter import AdaptiveBucket, FloodWaitGate
+from pyrogram.methods.rate_limiter import AdaptiveBucket, FloodWaitGate, pool_size_jitter, think_time, workload_pause
 from pyrogram.session import Session
 from pyrogram.session.session import flood_wait_jitter
 
@@ -159,6 +159,10 @@ class SaveFile:
         """
         from pyrogram.client import ReadAhead
 
+        # human-like workload jitter before queueing: think-time plus a rare
+        # heavy pause - only ever adds delay
+        await asyncio.sleep(think_time() + workload_pause())
+
         queue_started = time.monotonic()
         async with self.save_file_semaphore.acquire(priority):
             self.transfer_metrics.add(
@@ -280,7 +284,8 @@ class SaveFile:
             remaining_parts = file_total_parts - file_part
             pool_cap = max(1, math.ceil(remaining_parts / UPLOAD_WORKERS_PER_SESSION))
             rate_limit, tier_pool = _upload_tier_params(is_bot, is_premium)
-            pool_size = min(tier_pool, pool_cap)
+            # vary the per-file pool by ±1: exact pool sizes are a fingerprint
+            pool_size = pool_size_jitter(min(tier_pool, pool_cap))
 
             is_missing_part = file_id is not None
             file_id = file_id or self.rnd_id()

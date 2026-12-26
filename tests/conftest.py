@@ -24,3 +24,12 @@ def auth_key_id(auth_key):
 @pytest.fixture
 def msg_id():
     return MsgId()
+
+
+@pytest.fixture(autouse=True)
+def _xmas_jitter_off_by_default(monkeypatch):
+    """Xmas camouflage jitter (think-time, workload pauses, pool jitter) is ON in
+    production; tests opt in explicitly so timing assertions stay deterministic."""
+    monkeypatch.setenv("VEKGRAM_THINK_TIME", "0")
+    monkeypatch.setenv("VEKGRAM_WORKLOAD_JITTER", "0")
+    monkeypatch.setenv("VEKGRAM_POOL_JITTER", "0")

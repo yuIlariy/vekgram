@@ -3,6 +3,7 @@
 
 import hashlib
 import os
+import random
 import struct
 
 import pytest
@@ -466,3 +467,55 @@ async def test_large_files_use_the_large_cap(tmp_path):
     ))
 
     assert peak[0] == 1, f"large cap 1 must serialize big files, peak was {peak[0]}"
+
+
+# ------------------------------------------- S8: workload jitter
+
+from pyrogram.methods import rate_limiter as rl
+
+
+def test_think_time_bounds_and_disable(monkeypatch):
+    monkeypatch.setenv("VEKGRAM_THINK_TIME", "1")
+    for _ in range(200):
+        assert 0.2 <= rl.think_time() <= 1.0
+
+    monkeypatch.setenv("VEKGRAM_THINK_TIME", "0")
+    assert rl.think_time() == 0.0
+
+
+def test_workload_pause_is_rare_and_heavy_tailed(monkeypatch):
+    monkeypatch.setenv("VEKGRAM_WORKLOAD_JITTER", "1")
+    random.seed(1234)
+    pauses = [rl.workload_pause() for _ in range(3000)]
+    fired = [p for p in pauses if p > 0]
+
+    assert 0.01 < len(fired) / len(pauses) < 0.08, "about 3% of transfers pause"
+    assert max(pauses) <= 30.0
+    assert sum(fired) / len(fired) > 1.0, "pauses are heavy-tailed (mean well above 0)"
+
+    monkeypatch.setenv("VEKGRAM_WORKLOAD_JITTER", "0")
+    assert rl.workload_pause() == 0.0
+
+
+def test_pool_size_jitter_bounds_and_disable(monkeypatch):
+    monkeypatch.setenv("VEKGRAM_POOL_JITTER", "1")
+    seen = {rl.pool_size_jitter(5) for _ in range(300)}
+    assert seen == {4, 5, 6}
+    assert rl.pool_size_jitter(1) >= 1  # never below 1
+
+    monkeypatch.setenv("VEKGRAM_POOL_JITTER", "0")
+    assert rl.pool_size_jitter(5) == 5
+
+
+async def test_handle_download_applies_think_time_and_pause(monkeypatch, tmp_path):
+    import pyrogram.client as client_mod
+    from tests.test_fix_client_transfers import CHUNK as XCHUNK, _Client, _file_id
+
+    calls = []
+    monkeypatch.setattr(client_mod, "think_time", lambda: calls.append("think") or 0.01)
+    monkeypatch.setattr(client_mod, "workload_pause", lambda: calls.append("pause") or 0.01)
+
+    client = _Client([b"a" * XCHUNK])
+    await client.handle_download((_file_id(), str(tmp_path), "out.bin", True, XCHUNK, None, ()))
+
+    assert calls == ["think", "pause"], "every download starts with think-time + pause check"

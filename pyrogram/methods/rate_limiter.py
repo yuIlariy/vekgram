@@ -22,6 +22,8 @@ import random
 import time
 from typing import Dict, Optional
 
+from pyrogram.env import env_flag
+
 
 def pace_jitter(delay: float) -> float:
     """Randomize a paced wait by up to +15% — never less.
@@ -288,3 +290,42 @@ class RateLimiter:
             if old:
                 self._buckets[category]._tokens = min(old._tokens, burst)
                 self._buckets[category]._total_taken = old._total_taken
+
+
+def think_time() -> float:
+    """A small human-like delay before a transfer starts.
+
+    A person reads the incoming message before acting; a bot reacts in the same
+    tick. One-sided (only ever adds delay), uniform in [0.2, 1.0] s.
+    VEKGRAM_THINK_TIME=0 disables it.
+    """
+    if not env_flag("VEKGRAM_THINK_TIME", True):
+        return 0.0
+
+    return random.uniform(0.2, 1.0)
+
+
+def workload_pause() -> float:
+    """An occasional longer pause between files - heavy-tailed, not uniform.
+
+    3% of transfers pause for an exponential(mean 3 s, capped 30 s) stretch, the
+    way a human hesitates or switches task. VEKGRAM_WORKLOAD_JITTER=0 disables it.
+    """
+    if not env_flag("VEKGRAM_WORKLOAD_JITTER", True):
+        return 0.0
+
+    if random.random() < 0.03:
+        return min(random.expovariate(1 / 3.0), 30.0)
+
+    return 0.0
+
+
+def pool_size_jitter(n: int) -> int:
+    """Vary the per-file pool size by ±1 so connection counts drift like a human's.
+
+    VEKGRAM_POOL_JITTER=0 keeps the exact tier value.
+    """
+    if not env_flag("VEKGRAM_POOL_JITTER", True):
+        return n
+
+    return max(1, n + random.randint(-1, 1))
