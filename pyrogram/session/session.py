@@ -196,6 +196,8 @@ class Session:
         self._flood_until = 0.0
         self._flood_gate = asyncio.Lock()
         self._flood_warned = False
+        # identical small queries in flight at once share one task (S6 coalescing)
+        self._inflight = {}
         self._backoff_until = 0.0
         self._backoff_gate = asyncio.Lock()
         self._backoff_warned = False
@@ -477,6 +479,7 @@ class Session:
         self._flood_warned = False
         self._backoff_until = 0.0
         self._backoff_warned = False
+        self._inflight = {}
 
         if self.connection:
             await self.connection.close()
@@ -1142,6 +1145,54 @@ class Session:
         if self.loop is not asyncio.get_running_loop() and not self._closed:
             self._adopt_running_loop()
 
+        key = self._inflight_key(query)
+
+        if key is not None:
+            existing = self._inflight.get(key)
+
+            if existing is not None and not existing.done():
+                # the identical query is already in flight on this session: await
+                # it instead of firing a duplicate at a possibly flooded method
+                return await asyncio.shield(existing)
+
+            task = asyncio.ensure_future(self._invoke_locked(query, retries, timeout, sleep_threshold))
+            self._inflight[key] = task
+
+            try:
+                return await asyncio.shield(task)
+            finally:
+                self._inflight.pop(key, None)
+
+        return await self._invoke_locked(query, retries, timeout, sleep_threshold)
+
+    def _inflight_key(self, query):
+        """Coalescing key for identical in-flight queries, or None to skip.
+
+        Upload parts are unique per offset and big payloads are never alike, so
+        only small idempotent queries (gets, acks-adjacent calls) coalesce.
+        """
+        if isinstance(query, (raw.functions.InvokeWithoutUpdates,
+                              raw.functions.InvokeWithTakeout,
+                              raw.functions.InvokeWithReCaptcha)):
+            inner = query.query
+        else:
+            inner = query
+
+        if isinstance(inner, (raw.functions.upload.SaveFilePart,
+                              raw.functions.upload.SaveBigFilePart)):
+            return None
+
+        try:
+            body = inner.write()
+        except Exception:
+            return None
+
+        if len(body) > 4096:
+            return None
+
+        return (inner.QUALNAME, bytes(body))
+
+    async def _invoke_locked(self, query, retries, timeout, sleep_threshold):
         if self._invoke_semaphore is None:
             return await self._invoke(query, retries, timeout, sleep_threshold)
 
@@ -1207,8 +1258,18 @@ class Session:
                     now = time.monotonic()
                     if self._flood_until <= now:
                         self._flood_warned = False  # the previous episode has passed
-                    self._flood_until = max(self._flood_until, now + amount)
-                    wait = self._flood_until - time.monotonic()
+                    shared = getattr(self.client, "_flood_deadlines", None)
+                    if shared is not None:
+                        # one deadline per (DC, method) for the whole account: every
+                        # session that hits this FLOOD_WAIT waits it out together
+                        # instead of each stacking its own sleep on the same tick
+                        key = (self.dc_id, query_name)
+                        shared[key] = max(shared.get(key, 0.0), now + amount)
+                        deadline = shared[key]
+                    else:
+                        deadline = self._flood_until = max(self._flood_until, now + amount)
+                    self._flood_until = max(self._flood_until, deadline)
+                    wait = deadline - time.monotonic()
                     warn = not self._flood_warned
                     self._flood_warned = True
 

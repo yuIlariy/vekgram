@@ -1061,6 +1061,9 @@ class Client(Methods):
         self._media_pool_demand = {}
         self._media_pool_users = {}
         self._transfer_shared = {}
+        # one flood deadline per (dc_id, method) shared by every session of this
+        # account, so a FLOOD_WAIT is waited out once, not once per session
+        self._flood_deadlines = {}
         self._primitives_loop = None
         self._app_config: Optional["raw.base.help.AppConfig"] = None
         self.cdn_session_pools = {}

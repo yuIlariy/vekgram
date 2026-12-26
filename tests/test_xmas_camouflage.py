@@ -238,3 +238,140 @@ async def test_a_quiet_link_still_times_out(monkeypatch):
         await s.send(raw.functions.Ping(ping_id=1), timeout=0.05)
 
     assert _time.monotonic() - started < 0.5, "a silent link must still time out promptly"
+
+
+# ------------------------------------------- S6: coalescing + shared flood deadline
+
+from types import SimpleNamespace
+
+from pyrogram.errors import FloodWait
+
+
+async def test_identical_inflight_queries_share_one_send(monkeypatch):
+    clock = _clock(monkeypatch)
+    s, _ = salt_session(monkeypatch, clock)
+    s.is_started.set()
+
+    calls = []
+
+    async def slow_send(query, **kwargs):
+        calls.append(query)
+        await asyncio.sleep(0.05)
+        return "the-answer"
+
+    s.send = slow_send
+
+    q = raw.functions.Ping(ping_id=7)
+    r1, r2 = await asyncio.gather(s.invoke(q), s.invoke(q))
+
+    assert r1 == r2 == "the-answer"
+    assert len(calls) == 1, "the identical in-flight query must not be sent twice"
+
+
+async def test_distinct_queries_and_upload_parts_are_never_coalesced(monkeypatch):
+    clock = _clock(monkeypatch)
+    s, _ = salt_session(monkeypatch, clock)
+    s.is_started.set()
+
+    calls = []
+
+    async def slow_send(query, **kwargs):
+        calls.append(query)
+        await asyncio.sleep(0.02)
+        return True
+
+    s.send = slow_send
+
+    await asyncio.gather(
+        s.invoke(raw.functions.Ping(ping_id=1)),
+        s.invoke(raw.functions.PingDelayDisconnect(ping_id=2, disconnect_delay=30)),
+        s.invoke(raw.functions.upload.SaveFilePart(file_id=1, file_part=0, bytes=b"x")),
+        s.invoke(raw.functions.upload.SaveFilePart(file_id=1, file_part=0, bytes=b"x")),
+    )
+
+    assert len(calls) == 4, "different methods and upload parts each fire their own request"
+
+
+async def test_inflight_key_skips_big_payloads(monkeypatch):
+    clock = _clock(monkeypatch)
+    s, _ = salt_session(monkeypatch, clock)
+    s.is_started.set()
+
+    assert s._inflight_key(raw.functions.Ping(ping_id=1)) is not None
+    assert s._inflight_key(raw.functions.upload.SaveBigFilePart(file_id=1, file_part=0, file_total_parts=2, bytes=b"x" * 100)) is None
+
+    class _Big:
+        QUALNAME = "functions.messages.FakeBig"
+
+        def write(self):
+            return b"x" * 5000
+
+    assert s._inflight_key(_Big()) is None
+
+
+async def test_flood_deadline_is_shared_per_dc_and_method(monkeypatch):
+    clock = _clock(monkeypatch)
+    s1, _ = salt_session(monkeypatch, clock)
+    s2, _ = salt_session(monkeypatch, clock)
+    s1.is_started.set()
+    s2.is_started.set()
+    shared = {}
+    s1.client = SimpleNamespace(name="t", _flood_deadlines=shared)
+    s2.client = SimpleNamespace(name="t", _flood_deadlines=shared)
+
+    state = {"n": 0}
+
+    async def flaky_send(query, **kwargs):
+        state["n"] += 1
+        if state["n"] == 1:
+            raise FloodWait(1, rpc_name="messages.GetHistory")
+        return "ok"
+
+    s1.send = flaky_send
+    s2.send = flaky_send
+
+    q = raw.functions.messages.GetHistory(
+        peer=raw.types.InputPeerEmpty(), offset_id=0, offset_date=0,
+        add_offset=0, limit=1, max_id=0, min_id=0, hash=0,
+    )
+
+    t0 = _time.monotonic()
+    assert await s1.invoke(q, timeout=5, sleep_threshold=10) == "ok"
+    first_elapsed = _time.monotonic() - t0
+
+    # the deadline was armed for the server-asked amount, shared per (dc, method)
+    key = (s1.dc_id, "messages.GetHistory")
+    assert key in shared
+    assert shared[key] >= t0 + 0.9
+
+    t0 = _time.monotonic()
+    assert await s2.invoke(q, timeout=5, sleep_threshold=10) == "ok"
+    second_elapsed = _time.monotonic() - t0
+
+    assert first_elapsed >= 0.9, "the first waiter sleeps the server-asked amount"
+    # the second session does not re-arm a fresh 0.4 s: it waits out the shared one
+    assert second_elapsed < 0.99, f"second session stacked its own sleep: {second_elapsed:.3f}s"
+
+
+async def test_per_session_flood_fallback_without_a_shared_map(monkeypatch):
+    clock = _clock(monkeypatch)
+    s, _ = salt_session(monkeypatch, clock)  # dummy client has no _flood_deadlines
+    s.is_started.set()
+
+    state = {"n": 0}
+
+    async def flaky_send(query, **kwargs):
+        state["n"] += 1
+        if state["n"] == 1:
+            raise FloodWait(1, rpc_name="messages.GetHistory")
+        return "ok"
+
+    s.send = flaky_send
+    q = raw.functions.messages.GetHistory(
+        peer=raw.types.InputPeerEmpty(), offset_id=0, offset_date=0,
+        add_offset=0, limit=1, max_id=0, min_id=0, hash=0,
+    )
+
+    t0 = _time.monotonic()
+    assert await s.invoke(q, timeout=5, sleep_threshold=10) == "ok"
+    assert _time.monotonic() - t0 >= 0.9
