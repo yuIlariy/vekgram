@@ -287,6 +287,10 @@ class SaveFile:
             md5_sum = md5() if not is_big and not is_missing_part else None
 
             dc_id = await self.storage.dc_id()
+            # cap how many files of this size class upload at once (uploads all
+            # go to the home DC, so this is effectively per-client too)
+            dc_slot = self._dc_file_slot(dc_id, file_size)
+            await dc_slot.acquire()
             pool_lease = contextlib.AsyncExitStack()
 
             try:
@@ -314,6 +318,7 @@ class SaveFile:
                     for i in range(n_workers)
                 ]
             except BaseException:
+                dc_slot.release()
                 await pool_lease.aclose()
                 raise
 
@@ -483,6 +488,7 @@ class SaveFile:
                 await _stop_workers(queue, workers)
                 budget.release_all()
                 await pool_lease.aclose()
+                dc_slot.release()
 
                 if isinstance(path, (str, os.PathLike)):
                     fp.close()

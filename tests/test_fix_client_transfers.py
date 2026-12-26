@@ -59,6 +59,10 @@ class _Client:
     MEDIA_POOL_CAP = pyrogram.Client.MEDIA_POOL_CAP
     _media_pool = pyrogram.Client._media_pool
     _cdn_pool = pyrogram.Client._cdn_pool
+    _dc_file_slot = pyrogram.Client._dc_file_slot
+    dc_small_file_cap = 4
+    dc_large_file_cap = 2
+    small_file_bytes = 20 * 1024 * 1024
     _get_cdn_session_pool = pyrogram.Client._get_cdn_session_pool
     executor = None
     crypto_executor = None
@@ -70,6 +74,7 @@ class _Client:
         self.get_file_semaphore = asyncio.Semaphore(1)
         self._media_pool_demand = {}
         self._transfer_shared = {}
+        self._dc_file_slots = {}
         self._media_pool_users = {}
         self._cdn_pool_demand = {}
         self._cdn_sessions_locks = {}

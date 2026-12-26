@@ -1086,6 +1086,14 @@ class Client(Methods):
         )
         self.transfer_metrics = TransferMetrics()
 
+        # per-DC fan-out caps by size class, like the official clients' queues
+        # (small/large queue max active operations, split at 20 MB): a human
+        # never streams fifteen files from one DC at once
+        self.dc_small_file_cap = int(os.environ.get("VEKGRAM_DC_SMALL_FILES", 4))
+        self.dc_large_file_cap = int(os.environ.get("VEKGRAM_DC_LARGE_FILES", 2))
+        self.small_file_bytes = int(os.environ.get("VEKGRAM_SMALL_FILE_BYTES", 20 * 1024 * 1024))
+        self._dc_file_slots = {}
+
         self._session_creation_gate = asyncio.Semaphore(4)
 
         self.is_connected = None
@@ -1182,6 +1190,7 @@ class Client(Methods):
         # the pacers keep what they learned and rebind their own lock; the shared
         # download cap is a plain semaphore and starts over
         self._transfer_shared.pop("download_in_flight", None)
+        self._dc_file_slots = {}
 
         self.updates_watchdog_event = asyncio.Event()
         self.media_pool_reaper_event = asyncio.Event()
@@ -2214,16 +2223,18 @@ class Client(Methods):
         written = [0]
 
         try:
-            # closed here and not whenever the generator is collected: a write that
-            # fails mid-download would otherwise keep the transfer slot and its
-            # read-ahead running past the error
-            async with contextlib.aclosing(
-                self.get_file(file_id, file_size, 0, 0, progress, progress_args, priority=priority, _write_file=None if in_memory else file, _resume=resume_offsets, _record=None if in_memory else _record, _written=None if in_memory else written)
-            ) as chunks:
-                async for chunk in chunks:
-                    if in_memory:
-                        file.write(chunk)
-                        written[0] += len(chunk)
+            # cap how many files stream from this DC at once, by size class
+            async with self._dc_file_slot(file_id.dc_id, file_size):
+                # closed here and not whenever the generator is collected: a write that
+                # fails mid-download would otherwise keep the transfer slot and its
+                # read-ahead running past the error
+                async with contextlib.aclosing(
+                    self.get_file(file_id, file_size, 0, 0, progress, progress_args, priority=priority, _write_file=None if in_memory else file, _resume=resume_offsets, _record=None if in_memory else _record, _written=None if in_memory else written)
+                ) as chunks:
+                    async for chunk in chunks:
+                        if in_memory:
+                            file.write(chunk)
+                            written[0] += len(chunk)
 
             if 0 < file_size and written[0] < file_size:
                 raise IncompleteDownload(file_size, written[0])
@@ -3467,6 +3478,19 @@ class Client(Methods):
 
     def _transfer_server_error_gate(self, dc_id: int) -> FloodWaitGate:
         return transfer_server_error_gate(self, dc_id)
+
+    def _dc_file_slot(self, dc_id: int, file_size: int) -> asyncio.Semaphore:
+        """Per-DC semaphore capping how many files of one size class stream in
+        parallel from that DC (official clients: small/large queue limits)."""
+        kind = "large" if file_size > self.small_file_bytes else "small"
+        cap = self.dc_large_file_cap if kind == "large" else self.dc_small_file_cap
+        slot = self._dc_file_slots.get((dc_id, kind))
+
+        if slot is None:
+            slot = asyncio.Semaphore(cap)
+            self._dc_file_slots[(dc_id, kind)] = slot
+
+        return slot
 
     async def _make_media_session(
         self,

@@ -375,3 +375,94 @@ async def test_per_session_flood_fallback_without_a_shared_map(monkeypatch):
     t0 = _time.monotonic()
     assert await s.invoke(q, timeout=5, sleep_threshold=10) == "ok"
     assert _time.monotonic() - t0 >= 0.9
+
+
+# ------------------------------------------- S4: per-DC file fan-out caps by size class
+
+import pyrogram
+
+
+class _CountingSlot:
+    def __init__(self, sem, active, peak):
+        self.sem, self.active, self.peak = sem, active, peak
+
+    async def __aenter__(self):
+        await self.sem.acquire()
+        self.active[0] += 1
+        self.peak[0] = max(self.peak[0], self.active[0])
+
+    async def __aexit__(self, *exc):
+        self.active[0] -= 1
+        self.sem.release()
+
+
+def _slot_recorder(client):
+    active, peak = [0], [0]
+    real = pyrogram.Client._dc_file_slot
+
+    def wrapped(dc_id, file_size):
+        return _CountingSlot(real(client, dc_id, file_size), active, peak)
+
+    client._dc_file_slot = wrapped
+    return peak
+
+
+def test_dc_file_slot_caps_by_size_class_and_dc():
+    client = pyrogram.Client("s4", api_id=1, api_hash="x", in_memory=True)
+
+    small2 = client._dc_file_slot(2, 1024)
+    large2 = client._dc_file_slot(2, 100 * 1024 * 1024)
+    small5 = client._dc_file_slot(5, 1024)
+
+    assert small2 is client._dc_file_slot(2, 5)          # same (dc, class) shares
+    assert small2 is not large2 and small2 is not small5  # class and DC differ
+    assert small2._value == client.dc_small_file_cap
+    assert large2._value == client.dc_large_file_cap
+
+
+async def test_same_dc_small_files_are_capped_at_handle_download(tmp_path):
+    from tests.test_fix_client_transfers import CHUNK as XCHUNK, _Client, _file_id
+
+    client = _Client([b"a" * XCHUNK, b"b" * XCHUNK])
+    client.dc_small_file_cap = 1  # one small file at a time per DC
+    peak = _slot_recorder(client)
+
+    await asyncio.gather(*(
+        client.handle_download((_file_id(), str(tmp_path), f"out{i}.bin", True, 2 * XCHUNK, None, ()))
+        for i in range(3)
+    ))
+
+    assert peak[0] == 1, f"cap 1 per DC must serialize, peak was {peak[0]}"
+
+
+async def test_a_higher_cap_lets_files_overlap(tmp_path):
+    from tests.test_fix_client_transfers import CHUNK as XCHUNK, _Client, _file_id
+
+    client = _Client([b"a" * XCHUNK, b"b" * XCHUNK])
+    client.dc_small_file_cap = 4
+    peak = _slot_recorder(client)
+
+    await asyncio.gather(*(
+        client.handle_download((_file_id(), str(tmp_path), f"out{i}.bin", True, 2 * XCHUNK, None, ()))
+        for i in range(3)
+    ))
+
+    assert peak[0] > 1, f"cap 4 must allow overlap, peak was {peak[0]}"
+
+
+async def test_large_files_use_the_large_cap(tmp_path):
+    from tests.test_fix_client_transfers import CHUNK as XCHUNK, _Client, _file_id
+
+    client = _Client([b"a" * XCHUNK] * 64)
+    client.dc_small_file_cap = 4
+    client.dc_large_file_cap = 1
+    client.small_file_bytes = 20 * 1024 * 1024
+    peak = _slot_recorder(client)
+
+    size = 64 * XCHUNK  # > 20 MB -> large class
+    await asyncio.gather(*(
+        client.handle_download((_file_id(), str(tmp_path), f"big{i}.bin", True, size, None, ()))
+        for i in range(2)
+    ))
+
+    assert peak[0] == 1, f"large cap 1 must serialize big files, peak was {peak[0]}"
