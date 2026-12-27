@@ -345,6 +345,27 @@ Environment knobs
     * - ``VEKGRAM_WIRE_PROFILE``
       - 0
       - record the wire-shape profile for ``wire_profile_summary()``
+    * - ``VEKGRAM_PART_SPECULATE`` / ``VEKGRAM_PART_SLOW_S``
+      - 1 / 10
+      - a file part that stays unanswered this long is re-issued on another pooled session (first answer wins) - a stalled tail chunk cannot block the finish
+    * - ``VEKGRAM_TAIL_FIRST``
+      - 1
+      - for files about one window big, request the last chunks first (no head-of-line blocking at the tail)
+    * - ``VEKGRAM_DL_FAIR_SHARE``
+      - 1
+      - cap each parallel file on a DC at window÷active-files workers (min 2), so one big file cannot starve the others
+    * - ``VEKGRAM_DL_ADAPTIVE_WINDOW`` / ``VEKGRAM_DL_WINDOW_MAX``
+      - 1 / 24
+      - per-DC in-flight window that grows +1/s on success and halves on flood/timeout (tdesktop download_manager_mtproto style)
+    * - ``VEKGRAM_TAIL_TIMEOUT``
+      - 10
+      - per-part deadline for the last two chunks of a known-size file (and the last upload parts, re-sent on another session; parts are idempotent server-side)
+    * - ``VEKGRAM_STALL_S``
+      - 15
+      - whole-transfer watchdog: fail only when no chunk completed for this long (0 disables)
+    * - ``VEKGRAM_MEDIA_WARM_GRACE``
+      - 60
+      - sessions that just finished a transfer are never reaped before this many seconds, even if the idle timeout is lower
 
 Setting ``VEKGRAM_SOCKET_BUFFER`` at all disables kernel autotuning, which costs fixed memory
 per session and caps throughput on high-latency links. That is why the default is 0.
@@ -466,3 +487,35 @@ A chunk that answers **500/503** is retried by its worker with exponential backo
 (1, 2, 4, … 30 s, jittered, capped at 5 min per part) while cutting that DC's pacer —
 the download slows down and keeps going instead of one bad chunk ending the file.
 Flood and connection-drop retries rotate to another session of the pool.
+
+Finishing smoothly
+------------------
+
+The tail of a big file is where transfers usually get stuck: one stalled last chunk
+used to park the whole file for a full media timeout (the classic "stuck at 99 %").
+vekgram treats the tail as special, the way the official clients do:
+
+- a part that stays unanswered past ``VEKGRAM_PART_SLOW_S`` (10 s) is **re-issued on
+  another pooled session** and the first answer wins (teleproto's per-part
+  ``requestDeadlineMs`` re-queue, gotd #2051, TDLib's part restart);
+- the last chunks of a known-size file get a **short deadline**
+  (``VEKGRAM_TAIL_TIMEOUT``, 10 s instead of 60 s), and the last *upload* parts are
+  re-sent on another session on timeout — parts are idempotent per
+  (file_id, file_part), the server dedupes them;
+- for files about one window big, the **last chunks are requested first**, so the
+  finish never queues behind mid-file stragglers;
+- parallel files on one DC **share the worker budget** (``VEKGRAM_DL_FAIR_SHARE``:
+  window ÷ active files, min 2) and the per-DC in-flight window itself **adapts**
+  (``VEKGRAM_DL_ADAPTIVE_WINDOW``: +1/s on success, halved on flood/timeout —
+  tdesktop's download window), so a 2 GB download and a 5 MB rename both finish;
+- a **short read before the known end of the file is a retry, not EOF** — a
+  truncated stream now raises ``IncompleteDownload`` instead of ending silently;
+- ``FILE_MIGRATE_X``/``NETWORK_MIGRATE_X`` on a chunk continues the download on a
+  media session of the new DC with all progress kept;
+- a CDN chunk that fails its hash is **re-fetched once from the master DC**
+  (``cdn_supported=False``) instead of failing the file;
+- a whole-transfer **watchdog** fails only on zero progress for
+  ``VEKGRAM_STALL_S`` (15 s) — a slow-but-alive tail is not killed at a fixed cliff;
+- media sessions that just finished a transfer stay **warm** for
+  ``VEKGRAM_MEDIA_WARM_GRACE`` (60 s), so a burst of files pays the auth handshake
+  once per burst.
