@@ -99,10 +99,20 @@ async def test_a_download_terminates_when_the_workers_run_out_of_work():
 
 async def test_many_downloads_all_terminate():
     dc = FakeDC(FILE, step=FAST)
+    client = make_client(dc, "e2e-many", premium=True)
 
-    result, _ = await asyncio.wait_for(run_streams(dc, 30), timeout=120)
+    totals = await asyncio.wait_for(
+        asyncio.gather(*(stream_all(client, dc.file_size) for _ in range(30))),
+        timeout=120,
+    )
 
-    assert result.dc.served == 30 * (FILE // CHUNK)
+    # every one of the 30 streams got every byte, and nothing timed out
+    assert totals == [FILE] * 30
+    assert dc.timeouts == 0
+    # identical in-flight queries are coalesced and per-DC fan-out is capped,
+    # so the DC serves no more parts than the 30 x 20 the streams asked for
+    # (dedup means fewer - that is the point, not a stall)
+    assert 0 < dc.served <= 30 * (FILE // CHUNK)
 
 
 async def test_chunks_arrive_in_order_under_load():
