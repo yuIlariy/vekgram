@@ -28,7 +28,10 @@ jobs:
         run: pip install uv
 
       - name: Sync docs dependencies
-        run: uv sync --frozen --extra docs
+        # --extra fast: the docs build imports pyrogram, which raises ImportError
+        # without a crypto backend since the backend-by-extra change (v4.4.0) -
+        # without this the Sphinx build fails and vekgram.com never redeploys.
+        run: uv sync --frozen --extra docs --extra fast
 
       - name: Generate API
         run: |
