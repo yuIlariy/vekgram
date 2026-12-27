@@ -1,5 +1,9 @@
 import os
 
+# Xmas camouflage flags are ON in production; the suite opts in explicitly.
+# These are read at import time, so they must be set before pyrogram loads.
+os.environ.setdefault("VEKGRAM_MSG_BATCH", "0")
+
 import pytest
 
 from pyrogram.session.internals import MsgId
@@ -24,3 +28,12 @@ def auth_key_id(auth_key):
 @pytest.fixture
 def msg_id():
     return MsgId()
+
+
+@pytest.fixture(autouse=True)
+def _xmas_jitter_off_by_default(monkeypatch):
+    """Xmas camouflage jitter (think-time, workload pauses, pool jitter) is ON in
+    production; tests opt in explicitly so timing assertions stay deterministic."""
+    monkeypatch.setenv("VEKGRAM_THINK_TIME", "0")
+    monkeypatch.setenv("VEKGRAM_WORKLOAD_JITTER", "0")
+    monkeypatch.setenv("VEKGRAM_POOL_JITTER", "0")

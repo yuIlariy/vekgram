@@ -446,7 +446,7 @@ async def test_send_hand_packs_upload_parts_and_declares_their_real_length(
 
     packed = []
     monkeypatch.setattr(
-        "pyrogram.session.session.warpcrypto.pack_message",
+        "pyrogram.session.session._pack_message",
         lambda msg_id, seq_no, serialized, *rest: packed.append(bytes(serialized)) or b"p",
     )
 
@@ -1502,7 +1502,7 @@ def salt_session(monkeypatch, clock):
 
         return b"p"
 
-    monkeypatch.setattr(session_mod.warpcrypto, "pack_message", pack)
+    monkeypatch.setattr(session_mod, "_pack_message", pack)
 
     return s, sent
 
@@ -1593,8 +1593,23 @@ async def test_future_salts_are_not_asked_for_on_every_ping(monkeypatch, clock, 
     s.connection.answer = answers_future_salts(current_left=3600)
     ping = raw.functions.PingDelayDisconnect.ID
 
-    await run_ping_worker(s, monkeypatch, lambda: len(salts_of(sent, ping)) >= 10)
+    # the link must look quiet for a full interval at every step, otherwise the
+    # keepalive is skipped (a busy link is provably alive) and no ping is sent
+    monkeypatch.setattr(Session, "PING_INTERVAL", 0.005)
+    s.ping_task = asyncio.ensure_future(s.ping_worker())
 
+    try:
+        for _ in range(5000):
+            mono["t"] += 0.05  # the link has been quiet for a full interval
+            if len(salts_of(sent, ping)) >= 10:
+                break
+            await asyncio.sleep(0.01)  # real time, so the worker's timer fires
+
+        assert len(salts_of(sent, ping)) >= 10
+    finally:
+        await asyncio.wait_for(s.stop(), timeout=5)
+
+    assert s.ping_task.done()
     assert len(salts_of(sent, raw.functions.GetFutureSalts.ID)) == 1
 
     # Even well past the interval, a pool with an hour left is not asked for again.

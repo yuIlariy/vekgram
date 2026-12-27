@@ -38,6 +38,7 @@ import pytest
 
 import pyrogram
 import pyrogram.client
+from pyrogram.connection.transport.tcp.tcp_abridged import TCPAbridged
 from pyrogram import raw
 from pyrogram.errors import ListenerTimeout
 from pyrogram.file_id import FileType
@@ -306,6 +307,10 @@ def wired_app(monkeypatch):
 
     client = pyrogram.Client(
         "wired", api_id=1, api_hash="x", workers=2,
+        # the loopback server holds the socket but never parses frames; abridged
+        # keeps the wire minimal (the default padded_o would be fine too, the
+        # server never reads), pinned so the test does not depend on the default
+        protocol_factory=TCPAbridged,
         session_string=asyncio.run(_authorised_session_string("127.0.0.1", server.port))
     )
 
@@ -410,6 +415,9 @@ def echo_app(monkeypatch):
 
     client = pyrogram.Client(
         "echo", api_id=1, api_hash="x", workers=2,
+        # the echo server speaks abridged (strips the 0xef open byte and echoes
+        # length-prefixed frames), so pin abridged instead of the padded_o default
+        protocol_factory=TCPAbridged,
         session_string=asyncio.run(_authorised_session_string("127.0.0.1", server.port))
     )
 
@@ -682,10 +690,16 @@ async def test_a_full_stream_still_yields_every_chunk(document_id):
 
 class DownloadingClient:
     handle_download = pyrogram.Client.handle_download
+    _dc_file_slot = pyrogram.Client._dc_file_slot
+    wire_profile = None
+    dc_small_file_cap = 4
+    dc_large_file_cap = 2
+    small_file_bytes = 20 * 1024 * 1024
 
     def __init__(self):
         self.closed = False
         self.transfer_metrics = pyrogram.client.TransferMetrics()
+        self._dc_file_slots = {}
 
     async def get_file(self, *args, **kwargs):
         try:

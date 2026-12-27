@@ -164,6 +164,7 @@ def pyrogram_api():
             resolve_peer
             save_file
             set_dc
+            wire_profile_summary
         """,
         auth="""
         Authorization

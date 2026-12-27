@@ -33,6 +33,7 @@ from io import BytesIO
 from typing import Dict, List, Optional, Union
 
 import pyrogram
+from pyrogram.env import env_flag
 from pyrogram import enums, raw, types
 from pyrogram.file_id import DOCUMENT_TYPES, PHOTO_TYPES, FileId, FileType
 from pyrogram.types.messages_and_media.message import Str
@@ -1021,3 +1022,4 @@ def unbound_handler_args(receiver, filters, group: int):
         return receiver, filters
 
     return (receiver if receiver is not None else filters), group
+

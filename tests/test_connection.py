@@ -54,7 +54,7 @@ from pyrogram.connection.proxy import (
     client_proxy_address,
     normalize_proxy,
 )
-from pyrogram.connection.transport import TCP, TCPAbridged, TCPFull, TCPPaddedIntermediate
+from pyrogram.connection.transport import TCP, TCPAbridged, TCPFull, TCPPaddedIntermediate, TCPPaddedIntermediateO
 from pyrogram.connection.transport.tcp import (
     TCPAbridged,
     TCPPaddedIntermediate,
@@ -1173,14 +1173,14 @@ async def test_connection_computesprotocol_dc_id_from_media_and_test_mode() -> N
 @pytest.mark.parametrize(
     ("proxy", "expected"),
     [
-        pytest.param(None, TCPAbridged, id="no-proxy"),
-        pytest.param(SOCKS5Proxy(hostname="11.22.33.44", port=1234), TCPAbridged, id="socks5"),
-        pytest.param(_PLAIN_MTPROXY, TCPAbridged, id="mtproxy-plain"),
+        pytest.param(None, TCPPaddedIntermediateO, id="no-proxy"),
+        pytest.param(SOCKS5Proxy(hostname="11.22.33.44", port=1234), TCPPaddedIntermediateO, id="socks5"),
+        pytest.param(_PLAIN_MTPROXY, TCPPaddedIntermediateO, id="mtproxy-plain"),
         pytest.param(_DD_MTPROXY, TCPPaddedIntermediate, id="mtproxy-dd"),
         pytest.param(_EE_MTPROXY, TCPPaddedIntermediate, id="mtproxy-ee"),
         pytest.param(
             WebProxy(hostname="relay.example.com", secret=bytes.fromhex(PLAIN_SECRET_HEX)),
-            TCPAbridged,
+            TCPPaddedIntermediateO,
             id="web-plain",
         ),
         pytest.param(
@@ -2975,3 +2975,60 @@ async def test_connect_via_socks_proxy_still_dials_ipv4_through_socks4() -> None
         await transport._connect_via_socks_proxy(_IPV4_DC_ADDRESS)
 
     assert raised.value is refused
+
+
+# ------------------------------------------- xmas: padded obfuscated2 default transport
+
+def test_the_default_transport_is_padded_intermediate_inside_obfuscated2(monkeypatch) -> None:
+    # official clients default to padded intermediate (core.telegram.org/mtproto/
+    # mtproto-transports), wrapped in obfuscated2 on direct DC connections
+    from pyrogram.connection.connection import default_transport
+    from pyrogram.connection.transport import TCPPaddedIntermediateO
+
+    monkeypatch.delenv("VEKGRAM_TRANSPORT", raising=False)
+    assert default_transport() is TCPPaddedIntermediateO
+
+
+def test_vekgram_transport_selects_any_framing(monkeypatch) -> None:
+    from pyrogram.connection.connection import _TRANSPORTS, default_transport
+
+    for name, cls in _TRANSPORTS.items():
+        monkeypatch.setenv("VEKGRAM_TRANSPORT", name)
+        assert default_transport() is cls
+
+
+def test_vekgram_transport_rejects_an_unknown_name(monkeypatch) -> None:
+    from pyrogram.connection.connection import default_transport
+
+    monkeypatch.setenv("VEKGRAM_TRANSPORT", "bogus")
+    with pytest.raises(ValueError, match="VEKGRAM_TRANSPORT"):
+        default_transport()
+
+
+async def test_a_connection_without_a_factory_uses_the_padded_obfuscated2_default() -> None:
+    from pyrogram.connection import Connection
+    from pyrogram.connection.transport import TCPPaddedIntermediateO
+
+    connection = Connection(
+        dc_id=2, test_mode=False, ipv6=False,
+        server_address="unused", port=443,
+    )
+
+    assert connection.protocol_factory is TCPPaddedIntermediateO
+
+
+def test_a_client_without_a_factory_uses_the_padded_obfuscated2_default() -> None:
+    import pyrogram
+    from pyrogram.connection.transport import TCPPaddedIntermediateO
+
+    client = pyrogram.Client("xmas-default", api_id=1, api_hash="x", in_memory=True)
+    try:
+        assert client.protocol_factory is TCPPaddedIntermediateO
+    finally:
+        del client
+
+
+def test_a_proxy_secret_still_overrides_the_new_default() -> None:
+    # dd/ee secrets ask for random padding and win over any default
+    assert transport_class_for(_EE_MTPROXY, default=None) is TCPPaddedIntermediate
+    assert transport_class_for(_EE_MTPROXY) is TCPPaddedIntermediate

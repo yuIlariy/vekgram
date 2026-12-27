@@ -68,7 +68,8 @@ from pyrogram.errors import (
 )
 from pyrogram.handlers.handler import Handler
 from pyrogram.methods import Methods
-from pyrogram.methods.rate_limiter import AdaptiveBucket, FloodWaitGate, TokenBucket
+from pyrogram.methods.rate_limiter import AdaptiveBucket, FloodWaitGate, TokenBucket, WireProfile, pool_size_jitter, think_time, workload_pause
+from pyrogram.env import env_flag
 from pyrogram.qrlogin import QRLogin
 from pyrogram.session import Auth, Session
 from pyrogram.session.session import flood_wait_jitter
@@ -77,8 +78,9 @@ from pyrogram.types import LinkPreviewOptions, ListenerRegistry, TermsOfService,
 from pyrogram.utils import ainput
 
 from .connection import Connection, Proxy
+from .connection.connection import default_transport
 from .connection.proxy import ProxyDict, normalize_proxy
-from .connection.transport import TCP, TCPAbridged
+from .connection.transport import TCP
 from .dispatcher import Dispatcher
 from .file_id import FileId, FileType, ThumbnailSource
 from .mime_types import mime_types
@@ -417,6 +419,19 @@ def write_at(fd: int, data: bytes, offset: int) -> None:
             view = view[os.write(fd, view):]
 
 
+class _as_task:
+    """Awaitable wrapper around an already-computed value (for pool lists)."""
+
+    def __init__(self, value):
+        self._value = value
+
+    def __await__(self):
+        async def _coro():
+            return self._value
+
+        return _coro().__await__()
+
+
 def open_download_file(directory: str, path: str, size: int) -> BinaryIO:
     """Create *directory* and open the temporary download file *path*, pre-sized to *size*.
 
@@ -654,6 +669,21 @@ class Client(Methods):
             never adds the TLS record layer. A secret longer than 16 bytes - dd-prefixed or
             ee-prefixed - asks for random padding, and the transport that sends it is picked
             from the secret, so *proxy* is the only argument either scheme needs.
+
+        protocol_factory (``Type[TCP]``, *optional*):
+            Pass a custom TCP transport class for direct DC connections. Defaults to
+            obfuscated2-wrapped **padded intermediate** — the framing every official
+            client uses, so wire bytes look random and packet lengths carry no
+            plaintext signal. ``VEKGRAM_TRANSPORT`` picks another framing without
+            code changes: ``abridged``, ``intermediate``, ``padded``, ``full`` or any
+            of the ``*_o`` obfuscated2 variants (default ``padded_o``). A proxy secret
+            still overrides this, as before.
+
+        aux_sources (``list``, *optional*):
+            Other started :obj:`Client` instances (extra accounts) whose media sessions
+            big transfers may shard across, e.g. ``aux_sources=[aux]``. Each account keeps
+            its own human-like per-session rate; the main account's paced pool is never
+            diluted by the aux sessions. Used for heavy download/upload workloads.
 
         test_mode (``bool``, *optional*):
             Enable or disable login to the test servers.
@@ -944,9 +974,10 @@ class Client(Methods):
         fetch_stickers: Optional[bool] = True,
         init_connection_params: Optional[dict] = None,
         connection_factory: Type[Connection] = Connection,
-        protocol_factory: Type[TCP] = TCPAbridged,
+        protocol_factory: Optional[Type[TCP]] = None,
         loop: Optional[asyncio.AbstractEventLoop] = None,
         rate_limits: Optional[dict] = None,
+        aux_sources: Optional[list] = None,
         auto_no_updates: Optional[bool] = True
     ):
         super().__init__()
@@ -982,6 +1013,9 @@ class Client(Methods):
         self.sleep_threshold = sleep_threshold
         self.hide_password = hide_password
         self.max_concurrent_transmissions = max_concurrent_transmissions
+        # extra clients (e.g. other bots) whose media sessions shard big
+        # transfers alongside this one - see get_file/save_file
+        self.aux_sources = list(aux_sources) if aux_sources else []
         self.max_message_cache_size = max_message_cache_size
         self.max_listeners = max_listeners
         self.listener_timeout = listener_timeout
@@ -996,7 +1030,7 @@ class Client(Methods):
         self.fetch_stickers = fetch_stickers
         self.init_connection_params = init_connection_params
         self.connection_factory = connection_factory
-        self.protocol_factory = protocol_factory
+        self.protocol_factory = protocol_factory if protocol_factory is not None else default_transport()
 
         if isinstance(loop, asyncio.AbstractEventLoop):
             self.loop = loop
@@ -1051,6 +1085,9 @@ class Client(Methods):
         self._media_pool_demand = {}
         self._media_pool_users = {}
         self._transfer_shared = {}
+        # one flood deadline per (dc_id, method) shared by every session of this
+        # account, so a FLOOD_WAIT is waited out once, not once per session
+        self._flood_deadlines = {}
         self._primitives_loop = None
         self._app_config: Optional["raw.base.help.AppConfig"] = None
         self.cdn_session_pools = {}
@@ -1072,6 +1109,16 @@ class Client(Methods):
             self.loop, self.max_concurrent_downloads, "downloads"
         )
         self.transfer_metrics = TransferMetrics()
+
+        # per-DC fan-out caps by size class, like the official clients' queues
+        # (small/large queue max active operations, split at 20 MB): a human
+        # never streams fifteen files from one DC at once
+        self.dc_small_file_cap = int(os.environ.get("VEKGRAM_DC_SMALL_FILES", 4))
+        self.dc_large_file_cap = int(os.environ.get("VEKGRAM_DC_LARGE_FILES", 2))
+        self.small_file_bytes = int(os.environ.get("VEKGRAM_SMALL_FILE_BYTES", 20 * 1024 * 1024))
+        self._dc_file_slots = {}
+        # wire-shape profile (VEKGRAM_WIRE_PROFILE=1): packet/gap/ping/fan-out stats
+        self.wire_profile = WireProfile() if env_flag("VEKGRAM_WIRE_PROFILE", False) else None
 
         self._session_creation_gate = asyncio.Semaphore(4)
 
@@ -1169,6 +1216,7 @@ class Client(Methods):
         # the pacers keep what they learned and rebind their own lock; the shared
         # download cap is a plain semaphore and starts over
         self._transfer_shared.pop("download_in_flight", None)
+        self._dc_file_slots = {}
 
         self.updates_watchdog_event = asyncio.Event()
         self.media_pool_reaper_event = asyncio.Event()
@@ -2139,6 +2187,10 @@ class Client(Methods):
         resume_offsets = None
         record_fd = None
 
+        # human-like workload jitter: a short think-time, plus a rare heavy
+        # pause between files - only ever adds delay, never speeds anything up
+        await asyncio.sleep(think_time() + workload_pause())
+
         if not in_memory:
             directory = resolve_download_dir(directory)
             temp_file_path = os.path.abspath(re.sub("\\\\", "/", os.path.join(directory, file_name))) + ".temp"
@@ -2201,16 +2253,31 @@ class Client(Methods):
         written = [0]
 
         try:
-            # closed here and not whenever the generator is collected: a write that
-            # fails mid-download would otherwise keep the transfer slot and its
-            # read-ahead running past the error
-            async with contextlib.aclosing(
-                self.get_file(file_id, file_size, 0, 0, progress, progress_args, priority=priority, _write_file=None if in_memory else file, _resume=resume_offsets, _record=None if in_memory else _record, _written=None if in_memory else written)
-            ) as chunks:
-                async for chunk in chunks:
-                    if in_memory:
-                        file.write(chunk)
-                        written[0] += len(chunk)
+            # cap how many files stream from this DC at once, by size class
+            # (file_id is None for a few in-memory downloads; those share DC 0)
+            _dc_id = file_id.dc_id if file_id is not None else 0
+            _slot = self._dc_file_slot(_dc_id, file_size)
+            _wp = self.wire_profile
+            _kind = "large" if file_size > self.small_file_bytes else "small"
+
+            if _wp is not None:
+                _wp.record_dc_file(_dc_id, _kind, +1)
+
+            try:
+                async with _slot:
+                    # closed here and not whenever the generator is collected: a write that
+                    # fails mid-download would otherwise keep the transfer slot and its
+                    # read-ahead running past the error
+                    async with contextlib.aclosing(
+                        self.get_file(file_id, file_size, 0, 0, progress, progress_args, priority=priority, _write_file=None if in_memory else file, _resume=resume_offsets, _record=None if in_memory else _record, _written=None if in_memory else written)
+                    ) as chunks:
+                        async for chunk in chunks:
+                            if in_memory:
+                                file.write(chunk)
+                                written[0] += len(chunk)
+            finally:
+                if _wp is not None:
+                    _wp.record_dc_file(_dc_id, _kind, -1)
 
             if 0 < file_size and written[0] < file_size:
                 raise IncompleteDownload(file_size, written[0])
@@ -2370,9 +2437,12 @@ class Client(Methods):
                 )
 
                 total_chunks = math.ceil((file_size - offset_bytes) / chunk_size)
-                pool_size = min(dl_pool_size, total_chunks)
+                # vary the per-file pool by ±1: exact pool sizes are a fingerprint
+                pool_size = pool_size_jitter(min(dl_pool_size, total_chunks))
                 needs_pool = min(total, total_chunks) > 1
                 _paced_early = _is_bot or not _is_premium
+                pool_has_aux = False
+
                 if needs_pool:
                     if _paced_early:
                         # leave the sessions already demanded by transfers that
@@ -2383,6 +2453,20 @@ class Client(Methods):
                     pool_task = await pool_lease.enter_async_context(
                         self._media_pool(dc_id, pool_size)
                     )
+
+                    # aux sources: other accounts shard the same file's parts, so
+                    # each account runs a modest per-session rate (human-like)
+                    # while the aggregate throughput scales with the account count
+                    for other in getattr(self, "aux_sources", None) or []:
+                        try:
+                            extra = await other._get_media_session_pool(dc_id, pool_size)
+                        except Exception:
+                            continue
+
+                        for extra_session in extra or []:
+                            if all(extra_session is not x for x in await pool_task):
+                                pool_task = _as_task(list(await pool_task) + [extra_session])
+                                pool_has_aux = True
 
                 session = await self.get_session(dc_id, is_media=True)
 
@@ -2601,7 +2685,7 @@ class Client(Methods):
 
                     pool = await pool_task
 
-                    if _paced:
+                    if _paced and not pool_has_aux:
                         pool = pool[:dl_pool_size]
 
                     n_sessions = len(pool)
@@ -3454,6 +3538,29 @@ class Client(Methods):
 
     def _transfer_server_error_gate(self, dc_id: int) -> FloodWaitGate:
         return transfer_server_error_gate(self, dc_id)
+
+    def wire_profile_summary(self) -> Optional[dict]:
+        """The wire-shape profile recorded so far, or None when VEKGRAM_WIRE_PROFILE is off.
+
+        Returns:
+            A dict with outbound packet-size buckets, inter-packet gap buckets,
+            keepalive count/intervals and per-DC file fan-out (current/peak), or
+            None when the profile is disabled.
+        """
+        return self.wire_profile.summary() if self.wire_profile is not None else None
+
+    def _dc_file_slot(self, dc_id: int, file_size: int) -> asyncio.Semaphore:
+        """Per-DC semaphore capping how many files of one size class stream in
+        parallel from that DC (official clients: small/large queue limits)."""
+        kind = "large" if file_size > self.small_file_bytes else "small"
+        cap = self.dc_large_file_cap if kind == "large" else self.dc_small_file_cap
+        slot = self._dc_file_slots.get((dc_id, kind))
+
+        if slot is None:
+            slot = asyncio.Semaphore(cap)
+            self._dc_file_slots[(dc_id, kind)] = slot
+
+        return slot
 
     async def _make_media_session(
         self,

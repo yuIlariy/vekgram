@@ -33,7 +33,7 @@ from pyrogram import StopTransmission
 from pyrogram import raw
 from pyrogram import utils
 from pyrogram.errors import RPCError, Flood
-from pyrogram.methods.rate_limiter import AdaptiveBucket, FloodWaitGate
+from pyrogram.methods.rate_limiter import AdaptiveBucket, FloodWaitGate, pool_size_jitter, think_time, workload_pause
 from pyrogram.session import Session
 from pyrogram.session.session import flood_wait_jitter
 
@@ -159,6 +159,10 @@ class SaveFile:
         """
         from pyrogram.client import ReadAhead
 
+        # human-like workload jitter before queueing: think-time plus a rare
+        # heavy pause - only ever adds delay
+        await asyncio.sleep(think_time() + workload_pause())
+
         queue_started = time.monotonic()
         async with self.save_file_semaphore.acquire(priority):
             self.transfer_metrics.add(
@@ -280,20 +284,42 @@ class SaveFile:
             remaining_parts = file_total_parts - file_part
             pool_cap = max(1, math.ceil(remaining_parts / UPLOAD_WORKERS_PER_SESSION))
             rate_limit, tier_pool = _upload_tier_params(is_bot, is_premium)
-            pool_size = min(tier_pool, pool_cap)
+            # vary the per-file pool by ±1: exact pool sizes are a fingerprint
+            pool_size = pool_size_jitter(min(tier_pool, pool_cap))
 
             is_missing_part = file_id is not None
             file_id = file_id or self.rnd_id()
             md5_sum = md5() if not is_big and not is_missing_part else None
 
             dc_id = await self.storage.dc_id()
+            # cap how many files of this size class upload at once (uploads all
+            # go to the home DC, so this is effectively per-client too)
+            dc_slot = self._dc_file_slot(dc_id, file_size)
+            await dc_slot.acquire()
+
+            _wp = getattr(self, "wire_profile", None)
+            _kind = "large" if file_size > self.small_file_bytes else "small"
+
+            if _wp is not None:
+                _wp.record_dc_file(dc_id, _kind, +1)
             pool_lease = contextlib.AsyncExitStack()
 
             try:
                 pool_task = await pool_lease.enter_async_context(
                     self._media_pool(dc_id, pool_size)
                 )
-                pool = await pool_task
+                pool = list(await pool_task)
+
+                # aux sources: other accounts' sessions shard this file's parts
+                for other in getattr(self, "aux_sources", None) or []:
+                    try:
+                        extra = await other._get_media_session_pool(dc_id, pool_size)
+                    except Exception:
+                        continue
+
+                    for extra_session in extra or []:
+                        if all(extra_session is not x for x in pool):
+                            pool.append(extra_session)
 
                 if not pool:
                     raise OSError(f"No media session available for DC {dc_id}")
@@ -314,6 +340,11 @@ class SaveFile:
                     for i in range(n_workers)
                 ]
             except BaseException:
+                dc_slot.release()
+
+                if _wp is not None:
+                    _wp.record_dc_file(dc_id, _kind, -1)
+
                 await pool_lease.aclose()
                 raise
 
@@ -483,6 +514,10 @@ class SaveFile:
                 await _stop_workers(queue, workers)
                 budget.release_all()
                 await pool_lease.aclose()
+                dc_slot.release()
+
+                if _wp is not None:
+                    _wp.record_dc_file(dc_id, _kind, -1)
 
                 if isinstance(path, (str, os.PathLike)):
                     fp.close()

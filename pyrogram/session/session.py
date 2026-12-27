@@ -28,6 +28,8 @@ from hashlib import sha1
 from io import BytesIO
 from typing import Optional
 
+from pyrogram.crypto import mtproto
+from pyrogram.env import env_flag
 from pyrogram.crypto.backend import warpcrypto
 
 import pyrogram
@@ -69,6 +71,18 @@ def _serialize_file_part(data: TLObject) -> Optional[bytes]:
     return b"".join((header, prefix, data.bytes, bytes(padding)))
 
 
+def _pack_message(msg_id, seq_no, body, salt, session_id, auth_key, auth_key_id):
+    """Pack one outgoing message, with random 12..1024 padding unless disabled."""
+    if Session.MSG_PADDING:
+        return mtproto.pack_message_padded(
+            msg_id, seq_no, body, salt, session_id, auth_key, auth_key_id
+        )
+
+    return warpcrypto.pack_message(
+        msg_id, seq_no, body, salt, session_id, auth_key, auth_key_id
+    )
+
+
 def flood_wait_jitter(amount: float) -> float:
     # Requests that all hit the same FLOOD_WAIT and all sleep exactly `amount`
     # re-fire as one synchronized burst, which is what invites the next flood;
@@ -94,7 +108,27 @@ class Session:
     MAX_RETRIES = 10
     KEY_REJECTIONS = int(os.environ.get("VEKGRAM_KEY_REJECTIONS", 3))
     ACKS_THRESHOLD = 10
-    PING_INTERVAL = 5
+    # Official clients keep the main connection alive with a ~60 s ping
+    # (TDLib's default PingInterval is 60 s + 15 s timeout; tdesktop pings
+    # RTT-based and only force-pings after 45 s idle). A 5 s metronome is a bot
+    # fingerprint, so 60 s is the default now; VEKGRAM_PING_INTERVAL overrides.
+    PING_INTERVAL = float(os.environ.get("VEKGRAM_PING_INTERVAL", 60))
+    # A request whose pong sits behind other traffic is extended instead of
+    # timing out, while packets keep arriving (tdlib SessionConnection resets
+    # liveness on ANY packet; tdesktop onReceivedSome) - at most this many times
+    MAX_TRAFFIC_EXTENSIONS = int(os.environ.get("VEKGRAM_MAX_TRAFFIC_EXTENSIONS", 4))
+    # MTProto 2.0 pads every message with 12..1024 random bytes (official clients
+    # do, so packet lengths carry no plaintext signal); VEKGRAM_MSG_PADDING=0 keeps
+    # the backend's minimum-alignment padding instead
+    MSG_PADDING = env_flag("VEKGRAM_MSG_PADDING", True)
+    # Small control messages on non-media sessions are coalesced into one
+    # msg_container flushed after a random 5-30 ms (tdesktop coalesces the same
+    # way); media/CDN sessions and big payloads bypass batching entirely.
+    MSG_BATCH = env_flag("VEKGRAM_MSG_BATCH", True)
+    BATCH_MAX_BYTES = int(os.environ.get("VEKGRAM_BATCH_MAX_BYTES", 4096))
+    BATCH_MAX_MSGS = int(os.environ.get("VEKGRAM_BATCH_MAX_MSGS", 16))
+    BATCH_FLUSH_MIN_MS = float(os.environ.get("VEKGRAM_BATCH_FLUSH_MIN_MS", 5))
+    BATCH_FLUSH_MAX_MS = float(os.environ.get("VEKGRAM_BATCH_FLUSH_MAX_MS", 30))
     MEDIA_PING_INTERVAL = int(os.environ.get("VEKGRAM_MEDIA_PING_INTERVAL", 30))
     STORED_MSG_IDS_MAX_SIZE = 1000 * 2
     MAX_SKEW_AHEAD = 30
@@ -170,6 +204,13 @@ class Session:
         self._flood_until = 0.0
         self._flood_gate = asyncio.Lock()
         self._flood_warned = False
+        # identical small queries in flight at once share one task (S6 coalescing)
+        self._inflight = {}
+        # pending container batch for small non-media messages (S7 batching)
+        self._batch_buf = []
+        self._batch_lock = asyncio.Lock()
+        self._batch_flush_task = None
+        self._last_wire_send = 0.0
         self._backoff_until = 0.0
         self._backoff_gate = asyncio.Lock()
         self._backoff_warned = False
@@ -451,6 +492,9 @@ class Session:
         self._flood_warned = False
         self._backoff_until = 0.0
         self._backoff_warned = False
+        self._inflight = {}
+        self._batch_buf = []
+        self._batch_flush_task = None
 
         if self.connection:
             await self.connection.close()
@@ -466,6 +510,15 @@ class Session:
         log.info("Session stopped")
 
     def _fail_pending(self, value=ConnectionLost):
+        # a still-buffered container batch must fail its waiters too
+        for m, _ in self._batch_buf:
+            r = self.results.get(m.msg_id)
+            if r is not None and r.value is None:
+                r.value = value
+                r.event.set()
+
+        self._batch_buf = []
+
         for result in self.results.values():
             if result.value is None:
                 result.value = value
@@ -709,12 +762,23 @@ class Session:
             else:
                 break
 
+            # any received packet is proof of life (tdlib SessionConnection,
+            # tdesktop onReceivedSome): while traffic flows, skip the keepalive -
+            # a human client does not ping a connection that is busy
+            interval = self.ping_interval * random.uniform(0.8, 1.2)
+
             try:
-                await self.send(
-                    raw.functions.PingDelayDisconnect(
-                        ping_id=0, disconnect_delay=self.WAIT_TIMEOUT + 10
-                    ), False
-                )
+                if time.monotonic() - self.last_packet_received < interval:
+                    pass  # busy link: the ping would only add chatter
+                else:
+                    if getattr(self.client, "wire_profile", None) is not None:
+                        self.client.wire_profile.record_ping()
+
+                    await self.send(
+                        raw.functions.PingDelayDisconnect(
+                            ping_id=0, disconnect_delay=self.WAIT_TIMEOUT + 10
+                        ), False
+                    )
 
                 await self.flush_acks()
             except (OSError, TimeoutError, RPCError):
@@ -963,6 +1027,83 @@ class Session:
         log.info("Connection lost; reconnecting in %.1fs", delay)
         await asyncio.sleep(delay)
 
+    def _record_wire(self, size: int) -> None:
+        wp = getattr(self.client, "wire_profile", None)
+
+        if wp is None:
+            return
+
+        now = time.monotonic()
+
+        if self._last_wire_send:
+            wp.record_gap(now - self._last_wire_send)
+
+        self._last_wire_send = now
+        wp.record_packet(size)
+
+    def _batchable(self, serialized: bytes) -> bool:
+        """Whether this message may join the pending container batch.
+
+        Media/CDN sessions carry bulk parts and bypass coalescing (tdesktop
+        does the same for file-transfer connections); anything big goes out
+        on its own immediately.
+        """
+        if not Session.MSG_BATCH:
+            return False
+
+        if self.is_media or self.is_cdn:
+            return False
+
+        return len(serialized) <= Session.BATCH_MAX_BYTES
+
+    async def _flush_batch_later(self, delay: float) -> None:
+        await asyncio.sleep(delay)
+        await self._flush_batch()
+
+    async def _flush_batch(self) -> None:
+        """Send the pending container batch as one msg_container message.
+
+        A failed flush pushes the error into every buffered result, so each
+        waiter sees it exactly as if its own send had failed.
+        """
+        async with self._batch_lock:
+            batch = self._batch_buf
+            self._batch_buf = []
+            self._batch_flush_task = None
+
+        if not batch:
+            return
+
+        container = MsgContainer([m for m, _ in batch])
+        serialized = container.write()
+
+        try:
+            outer = self.msg_factory(container, len(serialized))
+
+            if len(serialized) <= Session.INLINE_CRYPTO_MAX:
+                payload = _pack_message(
+                    outer.msg_id, outer.seq_no, serialized,
+                    self._current_salt(), self.session_id, self.auth_key, self.auth_key_id,
+                )
+            else:
+                payload = await asyncio.get_running_loop().run_in_executor(
+                    self.connection.protocol.crypto_executor,
+                    _pack_message, outer.msg_id, outer.seq_no, serialized,
+                    self._current_salt(), self.session_id, self.auth_key, self.auth_key_id,
+                )
+
+            self._record_wire(len(payload))
+
+            await asyncio.wait_for(
+                self.connection.send(payload), timeout=self.WAIT_TIMEOUT
+            )
+        except BaseException as e:
+            for m, _ in batch:
+                r = self.results.get(m.msg_id)
+                if r is not None:
+                    r.value = e
+                    r.event.set()
+
     async def send(self, data: TLObject, wait_response: bool = True, timeout: float = WAIT_TIMEOUT,
                    retry: int = 0):
         if self.connection is None or self.connection.protocol is None:
@@ -982,44 +1123,97 @@ class Session:
 
         delivered = False
 
-        try:
-            if len(serialized) <= Session.INLINE_CRYPTO_MAX:
-                payload = warpcrypto.pack_message(
-                    message.msg_id,
-                    message.seq_no,
-                    serialized,
-                    self._current_salt(),
-                    self.session_id,
-                    self.auth_key,
-                    self.auth_key_id
-                )
-            else:
-                payload = await asyncio.get_running_loop().run_in_executor(
-                    self.connection.protocol.crypto_executor,
-                    warpcrypto.pack_message,
-                    message.msg_id,
-                    message.seq_no,
-                    serialized,
-                    self._current_salt(),
-                    self.session_id,
-                    self.auth_key,
-                    self.auth_key_id
+        if self._batchable(serialized):
+            # buffer into the pending container; flushed within 5-30 ms by the
+            # timer task, immediately when the buffer is full, or before the next
+            # non-batchable message (ordering)
+            async with self._batch_lock:
+                self._batch_buf.append((message, serialized))
+                full = (
+                    len(self._batch_buf) >= Session.BATCH_MAX_MSGS
+                    or sum(len(s) for _, s in self._batch_buf) >= 4 * Session.BATCH_MAX_BYTES
                 )
 
-            try:
-                await asyncio.wait_for(self.connection.send(payload), timeout=timeout or self.WAIT_TIMEOUT)
-            except asyncio.TimeoutError:
-                raise TimeoutError("Request send timed out")
+                if not full and (self._batch_flush_task is None or self._batch_flush_task.done()):
+                    delay = random.uniform(Session.BATCH_FLUSH_MIN_MS, Session.BATCH_FLUSH_MAX_MS) / 1000
+                    self._batch_flush_task = asyncio.ensure_future(self._flush_batch_later(delay))
+
+            if full:
+                await self._flush_batch()
 
             delivered = True
-        finally:
-            if wait_response and not delivered:
-                self.results.pop(msg_id, None)
+        else:
+            # a big/media message goes out directly; anything still buffered
+            # must go first to preserve order
+            if self._batch_buf:
+                await self._flush_batch()
+
+            try:
+                if len(serialized) <= Session.INLINE_CRYPTO_MAX:
+                    payload = _pack_message(
+                        message.msg_id,
+                        message.seq_no,
+                        serialized,
+                        self._current_salt(),
+                        self.session_id,
+                        self.auth_key,
+                        self.auth_key_id
+                    )
+                else:
+                    payload = await asyncio.get_running_loop().run_in_executor(
+                        self.connection.protocol.crypto_executor,
+                        _pack_message,
+                        message.msg_id,
+                        message.seq_no,
+                        serialized,
+                        self._current_salt(),
+                        self.session_id,
+                        self.auth_key,
+                        self.auth_key_id
+                    )
+
+                self._record_wire(len(payload))
+
+                try:
+                    await asyncio.wait_for(self.connection.send(payload), timeout=timeout or self.WAIT_TIMEOUT)
+                except asyncio.TimeoutError:
+                    raise TimeoutError("Request send timed out")
+
+                delivered = True
+            finally:
+                if wait_response and not delivered:
+                    self.results.pop(msg_id, None)
 
         if wait_response:
             try:
                 try:
-                    await asyncio.wait_for(self.results[msg_id].event.wait(), timeout)
+                    # TDLib/Telegram Android semantics: a response queued behind
+                    # other packets must not time out while the link still delivers
+                    # (gotd/td#1861, tdesktop onReceivedSome) - extend the deadline
+                    # once per burst of received packets, capped
+                    mark = self.last_packet_received
+                    deadline = time.monotonic() + timeout
+                    extensions = 0
+
+                    while True:
+                        remaining = deadline - time.monotonic()
+
+                        if remaining <= 0:
+                            break
+
+                        try:
+                            await asyncio.wait_for(self.results[msg_id].event.wait(), remaining)
+                            break
+                        except asyncio.TimeoutError:
+                            if (
+                                self.last_packet_received > mark
+                                and extensions < Session.MAX_TRAFFIC_EXTENSIONS
+                            ):
+                                mark = self.last_packet_received
+                                extensions += 1
+                                deadline = time.monotonic() + timeout
+                            else:
+                                break
                 except asyncio.TimeoutError:
                     pass
             finally:
@@ -1082,6 +1276,54 @@ class Session:
         if self.loop is not asyncio.get_running_loop() and not self._closed:
             self._adopt_running_loop()
 
+        key = self._inflight_key(query)
+
+        if key is not None:
+            existing = self._inflight.get(key)
+
+            if existing is not None and not existing.done():
+                # the identical query is already in flight on this session: await
+                # it instead of firing a duplicate at a possibly flooded method
+                return await asyncio.shield(existing)
+
+            task = asyncio.ensure_future(self._invoke_locked(query, retries, timeout, sleep_threshold))
+            self._inflight[key] = task
+
+            try:
+                return await asyncio.shield(task)
+            finally:
+                self._inflight.pop(key, None)
+
+        return await self._invoke_locked(query, retries, timeout, sleep_threshold)
+
+    def _inflight_key(self, query):
+        """Coalescing key for identical in-flight queries, or None to skip.
+
+        Upload parts are unique per offset and big payloads are never alike, so
+        only small idempotent queries (gets, acks-adjacent calls) coalesce.
+        """
+        if isinstance(query, (raw.functions.InvokeWithoutUpdates,
+                              raw.functions.InvokeWithTakeout,
+                              raw.functions.InvokeWithReCaptcha)):
+            inner = query.query
+        else:
+            inner = query
+
+        if isinstance(inner, (raw.functions.upload.SaveFilePart,
+                              raw.functions.upload.SaveBigFilePart)):
+            return None
+
+        try:
+            body = inner.write()
+        except Exception:
+            return None
+
+        if len(body) > 4096:
+            return None
+
+        return (inner.QUALNAME, bytes(body))
+
+    async def _invoke_locked(self, query, retries, timeout, sleep_threshold):
         if self._invoke_semaphore is None:
             return await self._invoke(query, retries, timeout, sleep_threshold)
 
@@ -1147,8 +1389,18 @@ class Session:
                     now = time.monotonic()
                     if self._flood_until <= now:
                         self._flood_warned = False  # the previous episode has passed
-                    self._flood_until = max(self._flood_until, now + amount)
-                    wait = self._flood_until - time.monotonic()
+                    shared = getattr(self.client, "_flood_deadlines", None)
+                    if shared is not None:
+                        # one deadline per (DC, method) for the whole account: every
+                        # session that hits this FLOOD_WAIT waits it out together
+                        # instead of each stacking its own sleep on the same tick
+                        key = (self.dc_id, query_name)
+                        shared[key] = max(shared.get(key, 0.0), now + amount)
+                        deadline = shared[key]
+                    else:
+                        deadline = self._flood_until = max(self._flood_until, now + amount)
+                    self._flood_until = max(self._flood_until, deadline)
+                    wait = deadline - time.monotonic()
                     warn = not self._flood_warned
                     self._flood_warned = True
 

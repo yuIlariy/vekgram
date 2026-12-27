@@ -66,6 +66,11 @@ class FakeClient:
     MEDIA_POOL_CAP = pyrogram.Client.MEDIA_POOL_CAP
     _media_pool = pyrogram.Client._media_pool
     executor = None
+    _dc_file_slot = pyrogram.Client._dc_file_slot
+    wire_profile = None
+    dc_small_file_cap = 4
+    dc_large_file_cap = 2
+    small_file_bytes = 20 * 1024 * 1024
 
     def __init__(self, chunks):
         self.name = "fake"
@@ -73,6 +78,7 @@ class FakeClient:
         self._media_pool_demand = {}
         self._media_pool_users = {}
         self._transfer_shared = {}
+        self._dc_file_slots = {}
         self.me = SimpleNamespace(is_bot=True, is_premium=False)
         self.transfer_metrics = TransferMetrics()
         self.session = FakeSession(chunks)

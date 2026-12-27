@@ -18,23 +18,67 @@
 
 import asyncio
 import logging
+import os
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional, Type
 
 from pyrogram.crypto.executor import get_crypto_executor
 from .proxy import Proxy, uses_random_padding
-from .transport import TCP, TCPAbridged, TCPPaddedIntermediate
+from .transport import (
+    TCP,
+    TCPAbridged,
+    TCPAbridgedO,
+    TCPFull,
+    TCPIntermediate,
+    TCPIntermediateO,
+    TCPPaddedIntermediate,
+    TCPPaddedIntermediateO,
+)
 from ..session.internals import DataCenter, get_dc_address
 
 log = logging.getLogger(__name__)
+
+_TRANSPORTS = {
+    "abridged": TCPAbridged,
+    "abridged_o": TCPAbridgedO,
+    "intermediate": TCPIntermediate,
+    "intermediate_o": TCPIntermediateO,
+    "padded": TCPPaddedIntermediate,
+    "padded_o": TCPPaddedIntermediateO,
+    "full": TCPFull,
+}
+
+
+def default_transport() -> Type[TCP]:
+    """The transport used for direct DC connections.
+
+    Official clients default to obfuscated2-wrapped padded intermediate -
+    core.telegram.org/mtproto/mtproto-transports: "clients should default to
+    the padded intermediate transport" - so wire bytes look random and packet
+    lengths carry no plaintext signal. That is vekgram's default too;
+    ``VEKGRAM_TRANSPORT`` picks another framing: ``abridged``, ``intermediate``,
+    ``padded``, ``full`` or any of the ``*_o`` obfuscated2 variants.
+    """
+    name = os.environ.get("VEKGRAM_TRANSPORT", "padded_o").strip().lower()
+
+    try:
+        return _TRANSPORTS[name]
+    except KeyError:
+        raise ValueError(
+            f"VEKGRAM_TRANSPORT must be one of {sorted(_TRANSPORTS)}, got {name!r}"
+        )
 
 # tdesktop's `kTestModeDcIdShift`.
 #  https://github.com/telegramdesktop/tdesktop/blob/23dff657fc857c3223fa20472aa8614b9ab2c7eb/Telegram/SourceFiles/mtproto/connection_abstract.h#L29
 TEST_MODE_DC_ID_SHIFT = 10000
 
 
-def transport_class_for(proxy: Optional[Proxy], default: Type[TCP] = TCPAbridged) -> Type[TCP]:
-    """The transport a proxy's secret requires, or ``default`` when it requires none."""
+def transport_class_for(proxy: Optional[Proxy], default: Optional[Type[TCP]] = None) -> Type[TCP]:
+    """The transport a proxy's secret requires, or ``default`` when it requires none.
+
+    ``default=None`` resolves to :func:`default_transport` (padded intermediate
+    inside obfuscated2, like the official clients).
+    """
     # A dd- or ee-prefixed secret asks for random padding, so the secret decides
     #  the framing and the caller does not: TDLib builds the same choice into its
     #  obfuscated transport's constructor.
@@ -42,7 +86,7 @@ def transport_class_for(proxy: Optional[Proxy], default: Type[TCP] = TCPAbridged
     if uses_random_padding(proxy):
         return TCPPaddedIntermediate
 
-    return default
+    return default if default is not None else default_transport()
 
 
 def protocol_dc_id(dc_id: int, test_mode: bool, media: bool) -> int:
@@ -90,7 +134,7 @@ class Connection:
         ipv6: bool,
         proxy: Optional[Proxy] = None,
         media: bool = False,
-        protocol_factory: Type[TCP] = TCPAbridged,
+        protocol_factory: Optional[Type[TCP]] = None,
         crypto_executor: Optional[ThreadPoolExecutor] = None,
         loop: Optional[asyncio.AbstractEventLoop] = None,
         server_address: Optional[str] = None,
@@ -106,7 +150,7 @@ class Connection:
         self.protocol_factory = transport_class_for(proxy, protocol_factory)
         self.crypto_executor = crypto_executor or get_crypto_executor()
 
-        if self.protocol_factory is not protocol_factory:
+        if proxy is not None and protocol_factory is not None and self.protocol_factory is not protocol_factory:
             log.debug(
                 "Proxy secret asks for random padding, so %s frames this connection",
                 self.protocol_factory.__name__

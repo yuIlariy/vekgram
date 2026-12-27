@@ -1103,12 +1103,14 @@ STEP = 0.004
 PARALLEL_WORKERS = 48
 
 
-def request():
+def request(index=0):
+    # distinct offsets per worker: identical offsets coalesce into one send
+    # (xmas S6), which is not what the in-flight cap is about
     return raw.functions.upload.GetFile(
         location=raw.types.InputDocumentFileLocation(
             id=1, access_hash=1, file_reference=b"", thumb_size=""
         ),
-        offset=0,
+        offset=index * CHUNK,
         limit=CHUNK,
     )
 
@@ -1118,13 +1120,13 @@ async def timeouts_for(cap):
     session = link.session()
     session._invoke_semaphore = asyncio.Semaphore(cap) if cap else None
 
-    async def one():
+    async def one(i):
         try:
-            await session.invoke(request(), retries=1, timeout=DEADLINE)
+            await session.invoke(request(i), retries=1, timeout=DEADLINE)
         except TimeoutError:
             pass
 
-    await asyncio.gather(*(one() for _ in range(PARALLEL_WORKERS)))
+    await asyncio.gather(*(one(i) for i in range(PARALLEL_WORKERS)))
     return link.timeouts
 
 
