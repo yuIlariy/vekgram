@@ -22,7 +22,7 @@ import random
 import time
 from typing import Dict, Optional
 
-from pyrogram.env import env_flag
+from pyrogram.env import env_flag, env_float
 
 
 def pace_jitter(delay: float) -> float:
@@ -329,6 +329,87 @@ def pool_size_jitter(n: int) -> int:
         return n
 
     return max(1, n + random.randint(-1, 1))
+
+
+def part_slow_s() -> float:
+    """How long a single file part may take before it is re-issued on another
+    session (speculative re-request). 0 disables speculation.
+
+    VEKGRAM_PART_SLOW_S (default 10 s): a stalled tail chunk is what makes a
+    99%-done file hang - official clients re-queue slow parts instead of
+    blocking the file on them (teleproto requestDeadlineMs, gotd #2051).
+    """
+    if not env_flag("VEKGRAM_PART_SPECULATE", True):
+        return 0.0
+
+    return max(0.0, env_float("VEKGRAM_PART_SLOW_S", 10.0))
+
+
+def tail_timeout_s() -> float:
+    """Per-part deadline for the last chunks of a known-size file.
+
+    VEKGRAM_TAIL_TIMEOUT (default 10 s, vs VEKGRAM_MEDIA_TIMEOUT 60 s mid-file):
+    the finish must not wait a full media timeout on one straggler.
+    """
+    return max(1.0, env_float("VEKGRAM_TAIL_TIMEOUT", 10.0))
+
+
+def stall_s() -> float:
+    """Whole-transfer watchdog: fail only when *no* part completed for this long.
+
+    A part may overrun its own deadline as long as the transfer keeps making
+    progress; a dead link shows zero progress. VEKGRAM_STALL_S (default 15 s,
+    0 disables) - the chigwell/telegram-mcp "time out only on stalls" rule.
+    """
+    return max(0.0, env_float("VEKGRAM_STALL_S", 15.0))
+
+
+class AdaptiveWindow:
+    """A per-DC in-flight window that grows on success and halves on floods.
+
+    Like Telegram Desktop's download_manager_mtproto (4→16 waited parts per
+    session, 1→8 sessions, grow on success / shrink on flood or slow responses,
+    per gotd #1878) and TDLib's ResourceManager: a shared budget in part units
+    that adapts, so a high-RTT link gets a bigger window while a flooded DC
+    shrinks - no burst-then-drop.
+    """
+
+    def __init__(self, base: int, maximum: int):
+        self.base = max(1, base)
+        self.maximum = max(self.base, maximum)
+        self._value = self.base
+        self._held = 0
+        self._last_grow = 0.0
+        self._cond = asyncio.Condition()
+
+    @property
+    def value(self) -> int:
+        return self._value
+
+    async def acquire(self) -> None:
+        async with self._cond:
+            await self._cond.wait_for(lambda: self._held < self._value)
+            self._held += 1
+
+    async def release(self) -> None:
+        async with self._cond:
+            self._held = max(0, self._held - 1)
+            self._cond.notify_all()
+
+    async def on_success(self) -> None:
+        # grow at most once per second so the window climbs gently
+        now = time.monotonic()
+
+        async with self._cond:
+            if self._value < self.maximum and now - self._last_grow >= 1.0:
+                self._value += 1
+                self._last_grow = now
+                self._cond.notify_all()
+
+    async def on_flood(self) -> None:
+        async with self._cond:
+            self._value = max(self.base, self._value // 2)
+            self._cond.notify_all()
 
 
 class WireProfile:

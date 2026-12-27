@@ -560,12 +560,14 @@ def window(offset, length):
 
 
 class CdnDC(FakeDC):
-    def __init__(self, size, hash_span, seed_hashes=False, corrupt_at=None):
+    def __init__(self, size, hash_span, seed_hashes=False, corrupt_at=None, corrupt_master_at=None):
         super().__init__(size)
 
         self.hash_span = hash_span
         self.seed_hashes = seed_hashes
         self.corrupt_at = corrupt_at
+        self.corrupt_master_at = corrupt_master_at  # master-DC copy also bad (T8 gives up)
+        self.master_refetches = 0
         self.hash_requests = 0
         self.hash_offsets = []
 
@@ -595,6 +597,21 @@ class CdnDC(FakeDC):
         inner = getattr(query, "query", query)
 
         if isinstance(inner, raw.functions.upload.GetFile):
+            if not inner.cdn_supported:
+                # the master-DC re-fetch used when a CDN chunk fails its hash (T8)
+                self.master_refetches += 1
+                length = min(CHUNK, max(0, self.file_size - inner.offset))
+                data = bytearray(plain(inner.offset, length))
+
+                if length and inner.offset == self.corrupt_master_at:
+                    data[0] ^= 0xFF
+
+                return raw.types.upload.File(
+                    type=raw.types.storage.FilePartial(),
+                    mtime=0,
+                    bytes=bytes(data),
+                )
+
             return raw.types.upload.FileCdnRedirect(
                 dc_id=203,
                 file_token=b"token",
@@ -664,9 +681,21 @@ async def test_cdn_download_reuses_hashes_it_already_holds():
     assert seeded.hash_requests == 0
 
 
-async def test_cdn_download_still_rejects_a_corrupted_chunk():
+async def test_cdn_download_recovers_a_corrupted_chunk_from_the_master_dc():
+    # T8: one bad CDN chunk is re-fetched from the master DC once (T8), so a
+    # large file no longer dies at 99% on a single CDN corruption
+    dc = CdnDC(SIZE, SIZE, seed_hashes=True, corrupt_at=4 * CHUNK)
+
+    assert await download_cdn_download(dc) == SIZE
+    assert dc.master_refetches == 1
+
+
+async def test_cdn_download_still_rejects_a_chunk_corrupted_everywhere():
+    # only when the master-DC copy is bad too does the mismatch still raise
     with pytest.raises(CDNFileHashMismatch):
-        await download_cdn_download(CdnDC(SIZE, SIZE, seed_hashes=True, corrupt_at=4 * CHUNK))
+        await download_cdn_download(
+            CdnDC(SIZE, SIZE, seed_hashes=True, corrupt_at=4 * CHUNK, corrupt_master_at=4 * CHUNK)
+        )
 
 
 async def test_cdn_download_writes_every_chunk_to_disk(tmp_path):

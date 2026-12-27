@@ -39,3 +39,16 @@ def env_flag(name: str, default: bool) -> bool:
         return False
 
     raise ValueError(f"{name} must be a boolean (1/0, true/false), got {raw!r}")
+
+
+def env_float(name: str, default: float) -> float:
+    """Read a float VEKGRAM_* environment knob; unparsable falls back to the default."""
+    raw = os.environ.get(name)
+
+    if raw is None:
+        return default
+
+    try:
+        return float(raw)
+    except ValueError:
+        return default

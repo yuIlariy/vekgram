@@ -33,7 +33,7 @@ from pyrogram import StopTransmission
 from pyrogram import raw
 from pyrogram import utils
 from pyrogram.errors import RPCError, Flood
-from pyrogram.methods.rate_limiter import AdaptiveBucket, FloodWaitGate, pool_size_jitter, think_time, workload_pause
+from pyrogram.methods.rate_limiter import AdaptiveBucket, FloodWaitGate, pool_size_jitter, tail_timeout_s, think_time, workload_pause
 from pyrogram.session import Session
 from pyrogram.session.session import flood_wait_jitter
 
@@ -171,7 +171,7 @@ class SaveFile:
             if path is None:
                 return None
 
-            async def worker(session):
+            async def worker(session, idx=0):
                 while True:
                     data = await queue.get()
 
@@ -179,7 +179,7 @@ class SaveFile:
                         return
 
                     try:
-                        await _send_part(session, data)
+                        await _send_part(session, data, pool, idx)
                         _acked[0] += 1
                         self.transfer_metrics.add("upload_bytes", len(data.bytes))
                         _pacer.on_success()
@@ -191,11 +191,21 @@ class SaveFile:
             # another file's logging or pacing state
             _flood_gate = FloodWaitGate()
 
-            async def _send_part(session, data):
+            async def _send_part(session, data, pool=None, idx=0):
+                # T6: the last parts of the file get a short deadline, and on a
+                # timeout they are re-sent on another pooled session - a part is
+                # idempotent per (file_id, file_part), the server dedupes, so a
+                # duplicate never corrupts the upload; an unacked last part is
+                # what makes an upload sit at 100%
+                tail = getattr(data, "file_part", 0) >= file_total_parts - 2
+                timeout = tail_timeout_s() if tail else Session.MEDIA_WAIT_TIMEOUT
+
                 for attempt in range(MAX_RETRIES):
                     try:
+                        # tail parts get one attempt at their short deadline;
+                        # this loop (with session rotation below) drives retries
                         if not await session.invoke(
-                            data, timeout=Session.MEDIA_WAIT_TIMEOUT, sleep_threshold=0
+                            data, timeout=timeout, retries=1 if tail else MAX_RETRIES, sleep_threshold=0
                         ):
                             raise OSError("part not accepted by the server")
                         break
@@ -236,6 +246,17 @@ class SaveFile:
                             await asyncio.sleep(delay + flood_wait_jitter(delay))
                         else:
                             self.transfer_metrics.add("retries")
+
+                            # T6: a timed-out tail part is re-sent on another pooled
+                            # session (the part is idempotent server-side)
+                            if (
+                                tail
+                                and isinstance(e, (OSError, TimeoutError, asyncio.TimeoutError))
+                                and pool is not None
+                                and len(pool) > 1
+                            ):
+                                session = pool[(idx + attempt + 1) % len(pool)]
+
                             log.warning(
                                 "Retrying upload part (attempt %d/%d): %s",
                                 attempt + 1, MAX_RETRIES, err_str[:120],
@@ -336,7 +357,7 @@ class SaveFile:
                     own=ReadAhead.OWN_SLOTS if (is_bot or not is_premium) else 0,
                 )
                 workers = [
-                    asyncio.create_task(worker(pool[i % len(pool)]))
+                    asyncio.create_task(worker(pool[i % len(pool)], i))
                     for i in range(n_workers)
                 ]
             except BaseException:
@@ -433,6 +454,13 @@ class SaveFile:
 
                         await budget.acquire()
 
+                        # T6: near the end of the file the stall ceiling shrinks to a
+                        # few tail deadlines - "finishing" must not park for minutes
+                        stall_limit = STALL_TIMEOUT
+
+                        if file_part >= file_total_parts - 2 * n_workers:
+                            stall_limit = min(STALL_TIMEOUT, max(30.0, tail_timeout_s() * 3))
+
                         while True:
                             try:
                                 await asyncio.wait_for(queue.put(rpc), timeout=30)
@@ -446,12 +474,12 @@ class SaveFile:
                                     log.warning(
                                         "Upload queue full: workers throttled (flood/connection churn), "
                                         "waiting up to %ss",
-                                        STALL_TIMEOUT,
+                                        stall_limit,
                                     )
-                                elif _now - _stalled_since > STALL_TIMEOUT:
+                                elif _now - _stalled_since > stall_limit:
                                     raise TimeoutError(
                                         "Upload stalled: no part completed for "
-                                        f"{STALL_TIMEOUT}s while workers are alive "
+                                        f"{stall_limit}s while workers are alive "
                                         "(flood or network throttling)"
                                     )
                                 await asyncio.sleep(1)
