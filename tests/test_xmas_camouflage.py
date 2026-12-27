@@ -181,7 +181,10 @@ async def test_ping_is_skipped_while_the_link_is_busy(monkeypatch):
 
     async def keep_the_link_busy():
         while True:
-            s.last_packet_received = _time.monotonic()
+            # a packet just arrived; +60 makes the skip decision independent
+            # of runner scheduling (a starved busy-loop would otherwise let
+            # one ping through on a loaded CI box)
+            s.last_packet_received = _time.monotonic() + 60
             await asyncio.sleep(0.002)
 
     busy = asyncio.ensure_future(keep_the_link_busy())
