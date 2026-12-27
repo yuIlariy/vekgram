@@ -2254,12 +2254,14 @@ class Client(Methods):
 
         try:
             # cap how many files stream from this DC at once, by size class
-            _slot = self._dc_file_slot(file_id.dc_id, file_size)
+            # (file_id is None for a few in-memory downloads; those share DC 0)
+            _dc_id = file_id.dc_id if file_id is not None else 0
+            _slot = self._dc_file_slot(_dc_id, file_size)
             _wp = self.wire_profile
             _kind = "large" if file_size > self.small_file_bytes else "small"
 
             if _wp is not None:
-                _wp.record_dc_file(file_id.dc_id, _kind, +1)
+                _wp.record_dc_file(_dc_id, _kind, +1)
 
             try:
                 async with _slot:
@@ -2275,7 +2277,7 @@ class Client(Methods):
                                 written[0] += len(chunk)
             finally:
                 if _wp is not None:
-                    _wp.record_dc_file(file_id.dc_id, _kind, -1)
+                    _wp.record_dc_file(_dc_id, _kind, -1)
 
             if 0 < file_size and written[0] < file_size:
                 raise IncompleteDownload(file_size, written[0])
