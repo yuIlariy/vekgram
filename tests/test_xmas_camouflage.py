@@ -350,6 +350,18 @@ async def test_inflight_key_skips_big_payloads(monkeypatch):
 
     assert s._inflight_key(_Big()) is None
 
+    # wzgram transfer parity: media/CDN sessions and all upload.* calls never coalesce
+    assert s._inflight_key(raw.functions.upload.GetFile(
+        location=raw.types.InputDocumentFileLocation(id=1, access_hash=1, file_reference=b"", thumb_size=""),
+        offset=0, limit=1024,
+    )) is None
+    s.is_media = True
+    assert s._inflight_key(raw.functions.Ping(ping_id=1)) is None
+    s.is_media = False
+    s.is_cdn = True
+    assert s._inflight_key(raw.functions.Ping(ping_id=1)) is None
+    s.is_cdn = False
+
 
 async def test_flood_deadline_is_shared_per_dc_and_method(monkeypatch):
     clock = _clock(monkeypatch)
@@ -422,218 +434,6 @@ async def test_per_session_flood_fallback_without_a_shared_map(monkeypatch):
 # ------------------------------------------- S4: per-DC file fan-out caps by size class
 
 import pyrogram
-
-
-class _CountingSlot:
-    def __init__(self, sem, active, peak):
-        self.sem, self.active, self.peak = sem, active, peak
-
-    async def __aenter__(self):
-        await self.sem.acquire()
-        self.active[0] += 1
-        self.peak[0] = max(self.peak[0], self.active[0])
-
-    async def __aexit__(self, *exc):
-        self.active[0] -= 1
-        self.sem.release()
-
-
-def _slot_recorder(client):
-    active, peak = [0], [0]
-    real = pyrogram.Client._dc_file_slot
-
-    def wrapped(dc_id, file_size):
-        return _CountingSlot(real(client, dc_id, file_size), active, peak)
-
-    client._dc_file_slot = wrapped
-    return peak
-
-
-def test_dc_file_slot_caps_by_size_class_and_dc():
-    client = pyrogram.Client("s4", api_id=1, api_hash="x", in_memory=True)
-
-    small2 = client._dc_file_slot(2, 1024)
-    large2 = client._dc_file_slot(2, 100 * 1024 * 1024)
-    small5 = client._dc_file_slot(5, 1024)
-
-    assert small2 is client._dc_file_slot(2, 5)          # same (dc, class) shares
-    assert small2 is not large2 and small2 is not small5  # class and DC differ
-    assert small2._value == client.dc_small_file_cap
-    assert large2._value == client.dc_large_file_cap
-
-
-async def test_same_dc_small_files_are_capped_at_handle_download(tmp_path):
-    from tests.test_fix_client_transfers import CHUNK as XCHUNK, _Client, _file_id
-
-    client = _Client([b"a" * XCHUNK, b"b" * XCHUNK])
-    client.dc_small_file_cap = 1  # one small file at a time per DC
-    peak = _slot_recorder(client)
-
-    await asyncio.gather(*(
-        client.handle_download((_file_id(), str(tmp_path), f"out{i}.bin", True, 2 * XCHUNK, None, ()))
-        for i in range(3)
-    ))
-
-    assert peak[0] == 1, f"cap 1 per DC must serialize, peak was {peak[0]}"
-
-
-async def test_a_higher_cap_lets_files_overlap(tmp_path):
-    from tests.test_fix_client_transfers import CHUNK as XCHUNK, _Client, _file_id
-
-    client = _Client([b"a" * XCHUNK, b"b" * XCHUNK])
-    client.dc_small_file_cap = 4
-    peak = _slot_recorder(client)
-
-    await asyncio.gather(*(
-        client.handle_download((_file_id(), str(tmp_path), f"out{i}.bin", True, 2 * XCHUNK, None, ()))
-        for i in range(3)
-    ))
-
-    assert peak[0] > 1, f"cap 4 must allow overlap, peak was {peak[0]}"
-
-
-async def test_large_files_use_the_large_cap(tmp_path):
-    from tests.test_fix_client_transfers import CHUNK as XCHUNK, _Client, _file_id
-
-    client = _Client([b"a" * XCHUNK] * 64)
-    client.dc_small_file_cap = 4
-    client.dc_large_file_cap = 1
-    client.small_file_bytes = 20 * 1024 * 1024
-    peak = _slot_recorder(client)
-
-    size = 64 * XCHUNK  # > 20 MB -> large class
-    await asyncio.gather(*(
-        client.handle_download((_file_id(), str(tmp_path), f"big{i}.bin", True, size, None, ()))
-        for i in range(2)
-    ))
-
-    assert peak[0] == 1, f"large cap 1 must serialize big files, peak was {peak[0]}"
-
-
-# ------------------------------------------- S8: workload jitter
-
-from pyrogram.methods import rate_limiter as rl
-
-
-def test_think_time_bounds_and_disable(monkeypatch):
-    monkeypatch.setenv("VEKGRAM_THINK_TIME", "1")
-    for _ in range(200):
-        assert 0.2 <= rl.think_time() <= 1.0
-
-    monkeypatch.setenv("VEKGRAM_THINK_TIME", "0")
-    assert rl.think_time() == 0.0
-
-
-def test_workload_pause_is_rare_and_heavy_tailed(monkeypatch):
-    monkeypatch.setenv("VEKGRAM_WORKLOAD_JITTER", "1")
-    random.seed(1234)
-    pauses = [rl.workload_pause() for _ in range(3000)]
-    fired = [p for p in pauses if p > 0]
-
-    assert 0.01 < len(fired) / len(pauses) < 0.08, "about 3% of transfers pause"
-    assert max(pauses) <= 30.0
-    assert sum(fired) / len(fired) > 1.0, "pauses are heavy-tailed (mean well above 0)"
-
-    monkeypatch.setenv("VEKGRAM_WORKLOAD_JITTER", "0")
-    assert rl.workload_pause() == 0.0
-
-
-def test_pool_size_jitter_bounds_and_disable(monkeypatch):
-    monkeypatch.setenv("VEKGRAM_POOL_JITTER", "1")
-    seen = {rl.pool_size_jitter(5) for _ in range(300)}
-    assert seen == {4, 5, 6}
-    assert rl.pool_size_jitter(1) >= 1  # never below 1
-
-    monkeypatch.setenv("VEKGRAM_POOL_JITTER", "0")
-    assert rl.pool_size_jitter(5) == 5
-
-
-async def test_handle_download_applies_think_time_and_pause(monkeypatch, tmp_path):
-    import pyrogram.client as client_mod
-    from tests.test_fix_client_transfers import CHUNK as XCHUNK, _Client, _file_id
-
-    calls = []
-    monkeypatch.setattr(client_mod, "think_time", lambda: calls.append("think") or 0.01)
-    monkeypatch.setattr(client_mod, "workload_pause", lambda: calls.append("pause") or 0.01)
-
-    client = _Client([b"a" * XCHUNK])
-    await client.handle_download((_file_id(), str(tmp_path), "out.bin", True, XCHUNK, None, ()))
-
-    assert calls == ["think", "pause"], "every download starts with think-time + pause check"
-
-
-# ------------------------------------------- S5: aux-source sharding
-
-async def test_aux_sources_extend_the_download_pool(tmp_path):
-    from tests.test_fix_client_transfers import CHUNK as XCHUNK, _Client, _file_id
-
-    class _AuxSession:
-        """A second account's media session; records which offsets it served."""
-
-        def __init__(self):
-            self.served = []
-
-        async def invoke(self, query, **kwargs):
-            await asyncio.sleep(0.001)  # real links yield on I/O; let other workers in
-            self.served.append(query.offset)
-            return raw.types.upload.File(
-                type=raw.types.storage.FilePartial(), mtime=0, bytes=b"y" * XCHUNK
-            )
-
-    class _AuxClient:
-        def __init__(self, session):
-            self._session = session
-            self.aux_sources = []
-
-        async def _get_media_session_pool(self, dc_id, n):
-            return [self._session]
-
-    primary = _Client([b"a" * XCHUNK] * 8)
-    # yield in the own session too, so both pools actually share the work
-    own_invoke = primary.session.invoke
-
-    async def yielding_invoke(query, **kwargs):
-        await asyncio.sleep(0.001)
-        return await own_invoke(query, **kwargs)
-
-    primary.session.invoke = yielding_invoke
-    aux_session = _AuxSession()
-    primary.aux_sources = [_AuxClient(aux_session)]
-
-    result = await primary.handle_download(
-        (_file_id(), str(tmp_path), "out.bin", True, 8 * XCHUNK, None, ())
-    )
-
-    assert result.getvalue() == b"a" * XCHUNK + b"y" * XCHUNK * 7 or len(result.getvalue()) == 8 * XCHUNK
-    assert aux_session.served, "aux account must serve part of the file"
-    assert len(aux_session.served) < 8, "own pool serves the rest"
-
-
-async def test_aux_sources_extend_the_upload_pool(tmp_path):
-    from types import SimpleNamespace as NS
-
-    from .e2e import CHUNK, FakeDC, make_client
-
-    size = 8 * CHUNK
-    path = tmp_path / "u.bin"
-    with open(path, "wb") as handle:
-        handle.truncate(size)
-
-    dc = FakeDC(size, step=0.002)
-    primary = make_client(dc, "aux-up", pool=dc.pool(2), bot=True)
-    primary.me = NS(is_bot=True, is_premium=False)
-    await primary.storage.open()
-
-    aux_dc = FakeDC(size, step=0.002)
-    aux_client = make_client(aux_dc, "aux-up", pool=aux_dc.pool(2), bot=True)
-    aux_client.me = NS(is_bot=True, is_premium=False)
-    primary.aux_sources = [aux_client]
-
-    await primary.save_file(str(path))
-
-    assert aux_dc.served > 0, "the aux account must upload part of the file"
-    assert dc.served > 0, "the own pool uploads the rest"
-    assert dc.served + aux_dc.served == size // (512 * 1024), "every 512 KiB part uploaded exactly once across both accounts"
 
 
 # ------------------------------------------- S7: container batching on non-media sessions
@@ -817,16 +617,3 @@ async def test_session_send_records_packets_and_gaps(monkeypatch):
 
     assert sum(wp.packets.values()) == 2
     assert sum(wp.gaps.values()) == 1, "the first send has no gap to record"
-
-
-async def test_download_records_dc_fanout(tmp_path):
-    from tests.test_fix_client_transfers import CHUNK as XCHUNK, _Client, _file_id
-
-    client = _Client([b"a" * XCHUNK])
-    wp = WireProfile()
-    client.wire_profile = wp
-
-    await client.handle_download((_file_id(), str(tmp_path), "out.bin", True, XCHUNK, None, ()))
-
-    entry = wp.dc_files[(2, "small")]
-    assert entry == {"current": 0, "peak": 1}, "fan-out peaks at 1 during the transfer and returns to 0"

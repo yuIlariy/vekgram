@@ -806,18 +806,16 @@ class FakeSession:
 
 class ReapableClient:
     reap_media_sessions = pyrogram.Client.reap_media_sessions
-    _reap_session_pool = pyrogram.Client._reap_session_pool
     MEDIA_SESSION_IDLE_TIMEOUT = pyrogram.Client.MEDIA_SESSION_IDLE_TIMEOUT
 
     def __init__(self):
         self.media_session_pools = {}
         self._media_sessions_locks = {}
         self._media_pool_users = {}
-        self.cdn_session_pools = {}
-        self._cdn_sessions_locks = {}
         self.media_sessions = {}
         self.sessions = {}
         self._session_locks = {}
+        self.me = None
         self.session = FakeSession(last_used=0)
 
 
@@ -1412,47 +1410,6 @@ async def test_the_transfer_budget_is_shared_between_clients():
         "each client holding its own budget means fifteen clients reserve "
         "fifteen times the memory, which is how a small host runs out"
     )
-
-
-async def test_a_disk_download_draws_on_the_shared_disk_budget(tmp_path):
-    from .e2e import CHUNK, FakeDC, document, make_client
-
-    file_size = 40 * CHUNK
-    dc = FakeDC(file_size, step=0.0005)
-    client = make_client(dc, "diskbudget")
-    # disk-bound chunks stay resident until their offloaded pwrite completes,
-    # so write-mode draws the tighter disk-write budget, shared client-wide
-    budget = client.disk_write_slots
-    read_ahead = client.read_ahead_slots
-    before = budget._value
-    ra_before = read_ahead._value
-    low = [before]
-
-    async def watch():
-        while True:
-            low[0] = min(low[0], budget._value)
-            await asyncio.sleep(0)
-
-    watcher = asyncio.ensure_future(watch())
-    path = tmp_path / "d.bin"
-    with open(path, "w+b") as handle:
-        handle.truncate(file_size)
-        async for _ in client.get_file(document(), file_size, _write_file=handle):
-            pass
-    watcher.cancel()
-    await asyncio.gather(watcher, return_exceptions=True)
-
-    assert low[0] < before, (
-        "writing straight to disk never touched the shared disk-write budget, so "
-        "fifteen clients downloading to disk hold unbounded resident chunks"
-    )
-    assert budget._value == before
-    assert read_ahead._value == ra_before, (
-        "write-mode downloads must not consume read-ahead slots; those are for "
-        "streaming, where chunks are held in memory by design"
-    )
-
-
 async def test_clients_share_one_handler_thread_pool():
     a = pyrogram.Client("pool_a", api_id=1, api_hash="x", in_memory=True)
     b = pyrogram.Client("pool_b", api_id=1, api_hash="x", in_memory=True)

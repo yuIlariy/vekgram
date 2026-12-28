@@ -1784,10 +1784,9 @@ async def test_stop_transmission_from_the_callback_still_stops_both_ways(tmp_pat
         (file_id(), str(tmp_path), "out.bin", False, 3 * CHUNK, stop_on_second, ())
     )
 
-    # a stopped download returns None and stops reporting, but keeps its temp
-    # file and sidecar: that is what makes the next attempt resume, not restart
-    assert result is None and (tmp_path / "out.bin.temp").exists()
-    assert (tmp_path / "out.bin.temp.parts").exists()
+    # a stopped download returns None and stops reporting, and its temp file is
+    # discarded (wzgram behavior: nothing is kept for a manual stop)
+    assert result is None and not (tmp_path / "out.bin.temp").exists()
     assert len(calls) == 2, f"download kept reporting after the stop: {calls}"
 
     calls.clear()
@@ -2076,7 +2075,6 @@ def _upload_capturing_client(base):
 
     class _Client(base):
         sent = None
-        save_file_priorities = []
         parse_mode = enums.ParseMode.DISABLED
 
         def rnd_id(self):
@@ -2086,7 +2084,6 @@ def _upload_capturing_client(base):
             return raw.types.InputPeerSelf()
 
         async def save_file(self, path, **kwargs):
-            _Client.save_file_priorities.append(kwargs.get("priority", 0))
             if path is None:
                 return None
 
@@ -2163,26 +2160,6 @@ async def test_sending_a_nameless_buffer_names_it_on_the_wire():
     assert name_of(media) == "sticker.webp", (
         "send_sticker has no file_name parameter, so the fallback is the only way"
     )
-
-
-async def test_send_document_forwards_upload_priority():
-    import io as _io
-
-    from pyrogram.methods.messages.send_document import SendDocument
-
-    client = _upload_capturing_client(SendDocument)
-
-    with pytest.raises(_CapturedUpload):
-        await client.send_document(
-            1,
-            _io.BytesIO(b"generated"),
-            thumb=_io.BytesIO(b"thumb"),
-            priority=7,
-        )
-
-    assert client.save_file_priorities == [7, 7]
-
-
 def test_something_that_is_not_a_name_falls_back():
     """The helper reached ``pathlib.Path(media)`` with whatever it was handed and
     raised ``TypeError`` on anything that was not a path.
@@ -3827,6 +3804,7 @@ async def test_a_media_session_handed_out_is_not_reaped_before_its_first_request
     class _MediaSession:
         results = {}
         is_restarting = False
+        auth_key_rejected = False
 
         def __init__(self):
             self.last_used = time.monotonic() - 10_000
@@ -3840,18 +3818,16 @@ async def test_a_media_session_handed_out_is_not_reaped_before_its_first_request
     class _Client:
         _get_media_session_pool = pyrogram.Client._get_media_session_pool
         reap_media_sessions = pyrogram.Client.reap_media_sessions
-        _reap_session_pool = pyrogram.Client._reap_session_pool
         MEDIA_SESSION_IDLE_TIMEOUT = 300
 
         def __init__(self):
             self.media_session_pools = {2: [_MediaSession()]}
             self._media_sessions_locks = {}
             self._media_pool_users = {}
-            self.cdn_session_pools = {}
-            self._cdn_sessions_locks = {}
             self.media_sessions = {}
             self.sessions = {}
             self._session_locks = {}
+            self.me = None
             self.session = None
 
     client = _Client()

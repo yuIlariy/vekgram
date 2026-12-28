@@ -5,7 +5,6 @@ from types import SimpleNamespace
 import pytest
 
 from pyrogram import enums, raw, types
-from pyrogram.client import PrioritySemaphore, TransferMetrics
 from pyrogram.methods.advanced.invoke import Invoke
 from pyrogram.methods.advanced.save_file import SaveFile
 from pyrogram.methods.chats.toggle_anti_spam import ToggleAntiSpam
@@ -134,8 +133,7 @@ async def test_get_custom_emoji_stickers_takes_string_ids():
 
 class _SaveClient(SaveFile):
     def __init__(self):
-        self.save_file_semaphore = PrioritySemaphore(1)
-        self.transfer_metrics = TransferMetrics()
+        self.save_file_semaphore = asyncio.Semaphore(1)
         self.loop = asyncio.get_running_loop()
 
 

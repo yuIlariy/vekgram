@@ -1058,9 +1058,16 @@ class Session:
         does the same for file-transfer connections); anything big goes out
         on its own immediately. Keepalives never batch either: the server's
         disconnect timer only resets on a ping_delay_disconnect of its own,
-        so a ping must not wait in a container for the next flush.
+        so a ping must not wait in a container for the next flush. The
+        handshake before the session is started never batches either: the
+        startup queries (ping, initConnection/getConfig) are latency-critical
+        and have no siblings to coalesce with, so waiting for the flush timer
+        would only add 5-30 ms to every session load.
         """
         if not Session.MSG_BATCH:
+            return False
+
+        if not self.is_started.is_set():
             return False
 
         if self.is_media or self.is_cdn:
@@ -1325,9 +1332,15 @@ class Session:
     def _inflight_key(self, query):
         """Coalescing key for identical in-flight queries, or None to skip.
 
-        Upload parts are unique per offset and big payloads are never alike, so
-        only small idempotent queries (gets, acks-adjacent calls) coalesce.
+        Media/CDN sessions and every ``upload.*`` call never coalesce: a GetFile
+        part is unique per offset and one shared answer must not stand in for
+        two workers (wzgram parity on the transfer path). Big payloads are
+        never alike, so only small idempotent queries on the main session
+        coalesce.
         """
+        if self.is_media or self.is_cdn:
+            return None
+
         if isinstance(query, (raw.functions.InvokeWithoutUpdates,
                               raw.functions.InvokeWithTakeout,
                               raw.functions.InvokeWithReCaptcha)):
@@ -1335,8 +1348,7 @@ class Session:
         else:
             inner = query
 
-        if isinstance(inner, (raw.functions.upload.SaveFilePart,
-                              raw.functions.upload.SaveBigFilePart)):
+        if "upload" in inner.QUALNAME.split("."):
             return None
 
         try:

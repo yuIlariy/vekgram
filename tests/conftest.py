@@ -31,16 +31,7 @@ def msg_id():
 
 
 @pytest.fixture(autouse=True)
-def _xmas_jitter_off_by_default(monkeypatch):
-    """Xmas camouflage jitter (think-time, workload pauses, pool jitter) is ON in
-    production; tests opt in explicitly so timing assertions stay deterministic."""
-    monkeypatch.setenv("VEKGRAM_THINK_TIME", "0")
-    monkeypatch.setenv("VEKGRAM_WORKLOAD_JITTER", "0")
-    monkeypatch.setenv("VEKGRAM_POOL_JITTER", "0")
-    # transfer-tail machinery is ON in production; tests that exercise it set
-    # these explicitly, the rest run with them off so timing stays deterministic
-    monkeypatch.setenv("VEKGRAM_PART_SLOW_S", "0")
-    monkeypatch.setenv("VEKGRAM_STALL_S", "0")
-    monkeypatch.setenv("VEKGRAM_TAIL_FIRST", "0")
-    monkeypatch.setenv("VEKGRAM_DL_FAIR_SHARE", "0")
-    monkeypatch.setenv("VEKGRAM_DL_ADAPTIVE_WINDOW", "0")
+def _wire_profile_off_by_default(monkeypatch):
+    """The wire-shape profile is opt-in (VEKGRAM_WIRE_PROFILE=1); tests that need
+    it enable it explicitly."""
+    monkeypatch.delenv("VEKGRAM_WIRE_PROFILE", raising=False)
