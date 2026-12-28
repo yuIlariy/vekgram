@@ -66,18 +66,6 @@ class FakeDC:
         self.served = 0
         self.timeouts = 0
 
-        # fault-injection hooks for the transfer-tail tests
-        self.requests = []        # (session_key, offset) of every GetFile
-        self.part_requests = []   # (session_key, file_part) of every upload part
-        self.slow_offsets = {}    # GetFile offset -> seconds that part stalls
-        self.slow_once = set()    # offsets that stall only the first request (then succeed)
-        self.slow_parts = {}      # upload part -> seconds it stalls
-        self.slow_parts_once = set()  # parts that stall only the first attempt
-        self.short_offsets = {}   # offset -> byte count returned (short read)
-        self.short_once = set()   # offsets that return short only the first time
-        self.migrate_to = None    # dc_id to FILE_MIGRATE every GetFile to (once per offset)
-        self._migrated = set()
-
     def session(self, client=None, is_media=True, dc_id=2):
         session = Session(
             client or SessionOwner(), dc_id, b"\x00" * 256, False,
@@ -101,51 +89,6 @@ class FakeDC:
             session.last_packet_received = time.monotonic()
 
             try:
-                inner = getattr(query, "query", query)
-
-                if isinstance(inner, raw.functions.upload.GetFile):
-                    self.requests.append((key, inner.offset))
-
-                    if self.migrate_to and inner.offset not in self._migrated:
-                        self._migrated.add(inner.offset)
-                        from pyrogram.errors import FileMigrate303
-                        raise FileMigrate303(value=self.migrate_to, rpc_name="upload.GetFile")
-
-                    if inner.offset in self.slow_offsets:
-                        stall = self.slow_offsets[inner.offset]
-
-                        if inner.offset in self.slow_once:
-                            # one-shot stall, consumed at request start so the
-                            # speculative re-issue on another session succeeds fast
-                            self.slow_once.discard(inner.offset)
-                            self.slow_offsets.pop(inner.offset, None)
-
-                        if timeout is not None and stall > timeout:
-                            # a part that overruns its deadline times out
-                            self.timeouts += 1
-                            await asyncio.sleep(timeout)
-                            raise TimeoutError("Request timed out")
-
-                        await asyncio.sleep(stall)
-
-                if isinstance(inner, (raw.functions.upload.SaveFilePart, raw.functions.upload.SaveBigFilePart)):
-                    part = getattr(inner, "file_part", 0)
-                    self.part_requests.append((key, part))
-
-                    if part in self.slow_parts:
-                        stall = self.slow_parts[part]
-
-                        if part in self.slow_parts_once:
-                            self.slow_parts_once.discard(part)
-                            self.slow_parts.pop(part, None)
-
-                        if timeout is not None and stall > timeout:
-                            self.timeouts += 1
-                            await asyncio.sleep(timeout)
-                            raise TimeoutError("Request timed out")
-
-                        await asyncio.sleep(stall)
-
                 needed = self.step * self.inflight
                 await asyncio.sleep(min(needed, timeout) if timeout else needed)
                 session.last_packet_received = time.monotonic()
@@ -170,20 +113,10 @@ class FakeDC:
         if isinstance(inner, raw.functions.upload.GetFile):
             self.served += 1
             remaining = max(0, self.file_size - inner.offset)
-            size = min(CHUNK, remaining)
-
-            if inner.offset in self.short_offsets:
-                size = min(size, self.short_offsets[inner.offset])
-
-                if inner.offset in self.short_once:
-                    # transient short read: only this once, then the full chunk
-                    self.short_once.discard(inner.offset)
-                    self.short_offsets.pop(inner.offset, None)
-
             return raw.types.upload.File(
                 type=raw.types.storage.FilePartial(),
                 mtime=0,
-                bytes=payload_for(inner.offset, size),
+                bytes=payload_for(inner.offset, min(CHUNK, remaining)),
             )
 
         if isinstance(
@@ -222,21 +155,9 @@ class TrackingDC(FakeDC):
         return max(self.high_water.values()) if self.high_water else 0
 
 
-def make_client(dc, name="e2e", pool=None, sessions=3, premium=False, bot=False, pools=None):
+def make_client(dc, name="e2e", pool=None, sessions=3, premium=False, bot=False):
     client = pyrogram.Client(name, api_id=1, api_hash="x", in_memory=True)
     client.me = SimpleNamespace(is_bot=bot, is_premium=premium)
-
-    if pools is not None:
-        # multi-DC routing: dc_id -> pool (used by the FILE_MIGRATE tests)
-        async def get_session(dc_id=None, **kwargs):
-            return pools.get(dc_id, pool or pools[list(pools)[0]])[0]
-
-        async def get_pool(dc_id, n):
-            return pools.get(dc_id, pool or pools[list(pools)[0]])
-
-        client.get_session = get_session
-        client._get_media_session_pool = get_pool
-        return client
 
     pool = pool if pool is not None else dc.pool(sessions, client)
 

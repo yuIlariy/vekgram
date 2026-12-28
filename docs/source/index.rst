@@ -16,8 +16,8 @@
 .. code-block:: bash
     :class: vg-install
 
-    pip install -U "vekgram[fast]"   # uvloop + warpcrypto (Rust) on Linux/macOS
-    pip install -U "vekgram[swift]"  # uvloop + swiftcrypto (Rust) on Linux/macOS
+    pip install -U vekgram            # warpcrypto (Rust crypto) is a core dependency
+    pip install -U "vekgram[fast]"    # optionally also uvloop on Linux/macOS
 
 .. code-block:: python
     :class: vg-hero-code
@@ -81,7 +81,7 @@
       </a>
       <a class="vg-card" href="topics/speedups/">
         <h3>Speedups</h3>
-        <p>uvloop, warpcrypto, and every transfer knob explained.</p>
+        <p>warpcrypto and uvloop, and every transfer knob explained.</p>
         <span class="vg-card-cta">topics/speedups &rarr;</span>
       </a>
       <a class="vg-card" href="api/client/">

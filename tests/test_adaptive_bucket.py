@@ -108,18 +108,10 @@ def test_no_raise_right_after_a_flood(monkeypatch):
     assert bucket.rate == 16 * 0.85 + 0.5
 
 
-def test_pace_jitter_only_delays_never_accelerates():
-    # stealth jitter must never shorten a paced wait: a shorter sleep would
-    # exceed the configured rate and invite floods
-    for _ in range(500):
-        d = rate_limiter.pace_jitter(2.0)
-        assert 2.0 <= d <= 2.0 * 1.15 + 1e-9, d
-
-
-async def test_acquire_never_beats_the_rate_despite_jitter():
-    # rate 100/s, burst 1: the first token is free, the next 9 need >= 0.09 s
-    # of waiting; with the +0..15% jitter the total lands in [0.09, ~0.104]
-    # plus scheduling slack
+async def test_acquire_sleeps_exactly_the_paced_wait():
+    # wzgram-exact transfer pacing: the bucket sleeps exactly the token deficit
+    # over the rate - never shorter (that would exceed the configured rate and
+    # invite floods) and with no jitter tail on the transfer path
     import time
 
     bucket = rate_limiter.TokenBucket(rate=100, burst=1)
@@ -129,9 +121,9 @@ async def test_acquire_never_beats_the_rate_despite_jitter():
     elapsed = time.monotonic() - started
 
     assert elapsed >= 9 / 100 - 0.02, (
-        f"acquired 10 tokens at 100/s in {elapsed:.3f}s - jitter must never "
-        "make the bucket faster than its rate"
+        f"acquired 10 tokens at 100/s in {elapsed:.3f}s - the pacer must never "
+        "run faster than its configured rate"
     )
-    assert elapsed < 9 / 100 * 1.15 + 0.25, (
-        f"{elapsed:.3f}s is far beyond the +15% jitter bound for a 0.09s wait"
+    assert elapsed < 9 / 100 + 0.25, (
+        f"{elapsed:.3f}s for a 0.09 s paced wait - wzgram adds no jitter tail here"
     )

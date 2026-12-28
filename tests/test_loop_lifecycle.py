@@ -690,16 +690,9 @@ async def test_a_full_stream_still_yields_every_chunk(document_id):
 
 class DownloadingClient:
     handle_download = pyrogram.Client.handle_download
-    _dc_file_slot = pyrogram.Client._dc_file_slot
-    wire_profile = None
-    dc_small_file_cap = 4
-    dc_large_file_cap = 2
-    small_file_bytes = 20 * 1024 * 1024
 
     def __init__(self):
         self.closed = False
-        self.transfer_metrics = pyrogram.client.TransferMetrics()
-        self._dc_file_slots = {}
 
     async def get_file(self, *args, **kwargs):
         try:
@@ -736,9 +729,6 @@ async def test_an_in_memory_download_still_returns_every_byte():
     assert client.closed
 
 async def _acquire(semaphore):
-    """Acquire a slot whether the semaphore is plain or priority-based."""
-    import inspect as _inspect
-    acq = semaphore.acquire()
-    if _inspect.isawaitable(acq):
-        return await acq
-    return await acq.__aenter__()
+    """Acquire a slot from the plain asyncio semaphore."""
+    await semaphore.acquire()
+    return semaphore

@@ -1314,14 +1314,6 @@ wheels = [
 ]
 
 [[package]]
-name = "swiftcrypto"
-version = "1.1.1"
-source = { registry = "https://pypi.org/simple" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/b3/5f/4793af5132a1050f563d54d21b15088c0156be6aff22230115582fcab543/swiftcrypto-1.1.1-cp38-abi3-manylinux_2_34_x86_64.whl", hash = "sha256:2d6e1ad5edc35b40a97e5ab37886514387b1c4da9d830b607001f98c1595f9c9", size = 243747, upload-time = "2026-12-16T04:37:59.656Z" },
-]
-
-[[package]]
 name = "tomli"
 version = "2.4.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1475,6 +1467,7 @@ source = { editable = "." }
 dependencies = [
     { name = "aiosqlite" },
     { name = "python-socks", extra = ["asyncio"] },
+    { name = "warpcrypto" },
 ]
 
 [package.optional-dependencies]
@@ -1500,18 +1493,13 @@ docs = [
     { name = "sphinx-copybutton" },
 ]
 fast = [
-    { name = "uvloop", marker = "(platform_python_implementation == 'CPython' and sys_platform == 'darwin') or (platform_python_implementation == 'CPython' and sys_platform == 'linux')" },
-    { name = "warpcrypto" },
+    { name = "uvloop", marker = "platform_python_implementation == 'CPython' and (sys_platform == 'darwin' or sys_platform == 'linux')" },
 ]
 mongo = [
     { name = "motor" },
 ]
 redis = [
     { name = "redis" },
-]
-swift = [
-    { name = "swiftcrypto" },
-    { name = "uvloop", marker = "(platform_python_implementation == 'CPython' and sys_platform == 'darwin') or (platform_python_implementation == 'CPython' and sys_platform == 'linux')" },
 ]
 
 [package.metadata]
@@ -1532,13 +1520,11 @@ requires-dist = [
     { name = "requests", marker = "extra == 'botapi'", specifier = ">=2.32" },
     { name = "sphinx", marker = "extra == 'docs'", specifier = ">=7" },
     { name = "sphinx-copybutton", marker = "extra == 'docs'", specifier = ">=0.5" },
-    { name = "swiftcrypto", marker = "extra == 'swift'", specifier = ">=1.1.1" },
     { name = "twine", marker = "extra == 'dev'", specifier = ">=5" },
-    { name = "uvloop", marker = "(platform_python_implementation == 'CPython' and sys_platform == 'darwin' and extra == 'fast') or (platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'fast')", specifier = "<=0.24.0" },
-    { name = "uvloop", marker = "(platform_python_implementation == 'CPython' and sys_platform == 'darwin' and extra == 'swift') or (platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'swift')", specifier = "<=0.24.0" },
-    { name = "warpcrypto", marker = "extra == 'fast'", specifier = ">=2.0.8" },
+    { name = "uvloop", marker = "platform_python_implementation == 'CPython' and ((sys_platform == 'darwin' and extra == 'fast') or (sys_platform == 'linux' and extra == 'fast'))", specifier = "<=0.24.0" },
+    { name = "warpcrypto", specifier = ">=2.0.8" },
 ]
-provides-extras = ["botapi", "dev", "docs", "fast", "mongo", "redis", "swift"]
+provides-extras = ["botapi", "dev", "docs", "fast", "mongo", "redis"]
 
 [[package]]
 name = "warpcrypto"

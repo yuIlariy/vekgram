@@ -52,7 +52,6 @@ from pyrogram.errors import (
     BadRequest,
     CDNFileHashMismatch,
     ChannelPrivate,
-    FileMigrate,
     Flood,
     FloodPremiumWait,
     FloodWait,
@@ -60,7 +59,6 @@ from pyrogram.errors import (
     InternalServerError,
     PersistentTimestampInvalid,
     ServiceUnavailable,
-    NetworkMigrate,
     PersistentTimestampOutdated,
     RPCError,
     SessionPasswordNeeded,
@@ -70,19 +68,7 @@ from pyrogram.errors import (
 )
 from pyrogram.handlers.handler import Handler
 from pyrogram.methods import Methods
-from pyrogram.methods.rate_limiter import (
-    AdaptiveBucket,
-    AdaptiveWindow,
-    FloodWaitGate,
-    TokenBucket,
-    WireProfile,
-    part_slow_s,
-    pool_size_jitter,
-    stall_s,
-    tail_timeout_s,
-    think_time,
-    workload_pause,
-)
+from pyrogram.methods.rate_limiter import AdaptiveBucket, FloodWaitGate, TokenBucket, WireProfile
 from pyrogram.env import env_flag, env_float
 from pyrogram.qrlogin import QRLogin
 from pyrogram.session import Auth, Session
@@ -159,69 +145,19 @@ def _resources_for_loop(loop: asyncio.AbstractEventLoop) -> dict:
     return resources
 
 
-def transfer_budget(size: int, name: str = "") -> asyncio.Semaphore:
-    # one semaphore per (loop, name, size): the read-ahead budget and the
-    # disk-write budget must stay independent on the same loop even when they
-    # are sized alike
+def transfer_budget(size: int) -> asyncio.Semaphore:
     loop = asyncio.get_event_loop()
-    budgets = _transfer_budgets.get(loop)
-
-    if budgets is None:
-        budgets = {}
-        _transfer_budgets[loop] = budgets
-
-    key = (name, size)
-    budget = budgets.get(key)
+    budget = _transfer_budgets.get(loop)
 
     if budget is None:
         budget = asyncio.Semaphore(size)
-        budgets[key] = budget
+        _transfer_budgets[loop] = budget
 
     return budget
 
 
-class TransferMetrics:
-    """Counters for transfer throughput, queueing, flood waits, and failures."""
-
-    def __init__(self):
-        self._values = {
-            "download_bytes": 0,
-            "upload_bytes": 0,
-            "download_queue_wait_seconds": 0.0,
-            "upload_queue_wait_seconds": 0.0,
-            "flood_waits": 0,
-            "flood_wait_seconds": 0.0,
-            "retries": 0,
-            "errors": 0,
-        }
-
-    def add(self, name: str, value=1) -> None:
-        self._values[name] += value
-
-    def snapshot(self) -> dict:
-        return dict(self._values)
 
 
-def transfer_priority_budget(
-    loop: asyncio.AbstractEventLoop, size: int, name: str
-) -> "PrioritySemaphore":
-    """Return one transfer-slot budget per event loop, shared by its clients."""
-    resources = _resources_for_loop(loop)
-    budgets = resources["semaphores"]
-    budget = budgets.get(name)
-
-    if budget is None:
-        budget = PrioritySemaphore(size)
-        budgets[name] = budget
-    elif budget.capacity != size:
-        log.warning(
-            "Transfer budget %s is already configured for %d concurrent jobs; "
-            "the first client on this event loop sets the process-wide limit",
-            name,
-            budget.capacity,
-        )
-
-    return budget
 
 
 def transfer_server_error_gate(client: "Client", dc_id: int) -> FloodWaitGate:
@@ -241,77 +177,8 @@ def transfer_server_error_gate(client: "Client", dc_id: int) -> FloodWaitGate:
     return gate
 
 
-class _PriorityLease:
-    __slots__ = ("_sem", "_fut")
-
-    def __init__(self, sem: "PrioritySemaphore", fut: "asyncio.Future | None"):
-        self._sem = sem
-        self._fut = fut  # None when the slot was free at acquire() time
-
-    async def __aenter__(self):
-        fut = self._fut
-        if fut is None:
-            return self
-        try:
-            await fut
-        except BaseException:
-            if fut.done() and not fut.cancelled():
-                # the slot was granted but the waiter was cancelled before it
-                # resumed: hand the slot straight to the next waiter
-                self._sem.release()
-            raise
-        return self
-
-    async def __aexit__(self, *exc):
-        self._sem.release()
 
 
-class PrioritySemaphore:
-    """Semaphore whose waiters are served highest-priority first (FIFO within a priority).
-
-    Use as ``async with sem:`` (priority 0) or ``async with sem.acquire(priority):``.
-    Downloads and uploads share the transfer slots; a renamer bot wants small
-    files (quick renames) to jump ahead of a big background transfer.
-    """
-
-    def __init__(self, value: int):
-        self.capacity = max(0, int(value))
-        self._value = self.capacity
-        self._waiters = []  # heap of (-priority, seq, future)
-        self._seq = 0
-
-    @property
-    def value(self) -> int:
-        return self._value
-
-    def locked(self) -> bool:
-        return self._value == 0
-
-    def acquire(self, priority: int = 0) -> _PriorityLease:
-        if self._value > 0 and not self._waiters:
-            self._value -= 1
-            return _PriorityLease(self, None)
-
-        fut = asyncio.get_running_loop().create_future()
-        heapq.heappush(self._waiters, (-int(priority), self._seq, fut))
-        self._seq += 1
-        return _PriorityLease(self, fut)
-
-    def release(self):
-        self._value += 1
-        while self._waiters and self._value > 0:
-            _, _, fut = heapq.heappop(self._waiters)
-            if not fut.done():
-                self._value -= 1
-                fut.set_result(None)
-                return
-
-    async def __aenter__(self):
-        await self.acquire(0).__aenter__()
-        return self
-
-    async def __aexit__(self, *exc):
-        self.release()
 
 
 class ReadAhead:
@@ -338,7 +205,6 @@ class ReadAhead:
         return self._shared + self._private
 
     async def _either(self) -> asyncio.Semaphore:
-        # own slots first, so a paused stream cannot eat the shared budget
         if self._own is None:
             await self._budget.acquire()
             return self._budget
@@ -413,9 +279,9 @@ _write_fallback_lock = threading.Lock()
 def write_at(fd: int, data: bytes, offset: int) -> None:
     """Write *data* at *offset* without disturbing the file position.
 
-    ``os.pwrite`` is POSIX-only and thread-safe. On Windows the seek and the
-    write are two syscalls sharing the fd offset, so the fallback is guarded
-    by ``_write_fallback_lock``.
+    ``os.pwrite`` is POSIX-only. On Windows the seek and the write are two
+    syscalls with no await between them, so concurrent download workers on the
+    event loop cannot interleave.
     """
     view = memoryview(data)
 
@@ -426,24 +292,12 @@ def write_at(fd: int, data: bytes, offset: int) -> None:
             offset += written
         return
 
-    with _write_fallback_lock:
-        os.lseek(fd, offset, os.SEEK_SET)
+    os.lseek(fd, offset, os.SEEK_SET)
 
-        while view:
-            view = view[os.write(fd, view):]
+    while view:
+        view = view[os.write(fd, view):]
 
 
-class _as_task:
-    """Awaitable wrapper around an already-computed value (for pool lists)."""
-
-    def __init__(self, value):
-        self._value = value
-
-    def __await__(self):
-        async def _coro():
-            return self._value
-
-        return _coro().__await__()
 
 
 def open_download_file(directory: str, path: str, size: int) -> BinaryIO:
@@ -466,158 +320,34 @@ def open_download_file(directory: str, path: str, size: int) -> BinaryIO:
     return file
 
 
-def _remove_quiet(path: str) -> None:
-    try:
-        os.remove(path)
-    except OSError:
-        pass
 
 
 def discard_download_file(file: BinaryIO, path: str) -> None:
     """Close and delete the temporary file of a download that did not finish."""
     file.close()
     os.remove(path)
-    _remove_quiet(path + ".parts")
 
 
 def finish_download_file(file: BinaryIO, path: str, final_path: str) -> None:
     """Close the temporary file of a finished download and move it to *final_path*."""
     file.close()
     shutil.move(path, final_path)
-    _remove_quiet(path + ".parts")
 
 
-def _open_existing_download_file(path: str, size: int) -> BinaryIO:
-    """Reopen a pre-sized temporary download file to resume it, sized to *size*."""
-    file = open(path, "r+b")
-
-    if size > 0:
-        try:
-            file.truncate(size)
-        except BaseException:
-            file.close()
-            raise
-
-    return file
 
 
-def _write_and_record(fd: int, data: bytes, offset: int, record) -> None:
-    """Write a chunk and record its offset as one unit, inside one thread.
-
-    The resume sidecar may only claim an offset once its bytes are on disk, so
-    the record must not be a separate step that a cancellation can skip.
-    """
-    write_at(fd, data, offset)
-    if record is not None:
-        record(offset)
 
 
-async def _offload_write(loop, executor, fd: int, data: bytes, offset: int, record=None, pending=None) -> None:
-    """Write one download chunk off the event-loop thread.
-
-    A 1 MiB write to a slow disk blocks the loop for the whole syscall and
-    stalls every other session and handler; the read-ahead budget already
-    bounds how many writes may be in flight, so the executor cannot run away.
-    When *pending* is given the in-flight future is tracked there, so the
-    caller can await it before closing the file or sidecar underneath it.
-    """
-    if loop is None:
-        loop = asyncio.get_running_loop()
-
-    if record is None and pending is None:
-        await loop.run_in_executor(executor, write_at, fd, data, offset)
-        return
-
-    fut = asyncio.ensure_future(
-        loop.run_in_executor(executor, _write_and_record, fd, data, offset, record)
-    )
-    if pending is not None:
-        pending.add(fut)
-        fut.add_done_callback(pending.discard)
-    # shield: cancelling the worker must not detach an in-flight write from
-    # *pending* - the thread keeps running and the record must still land
-    await asyncio.shield(fut)
 
 
-async def _offload_move(client, src: str, dst: str) -> None:
-    """Rename a finished temp file off the event-loop thread."""
-    loop = client.loop or asyncio.get_running_loop()
-    await loop.run_in_executor(client.executor, shutil.move, src, dst)
 
 
-_resolved_download_dirs: "dict[str, str]" = {}
 
 
-def resolve_download_dir(directory) -> str:
-    """Absolute path of *directory*, cached per directory string.
-
-    The directory itself is created by :func:`open_download_file` off the event
-    loop, together with opening the temp file.
-    """
-    # download_media hands in a pathlib.Path (workdir / ...); re.sub needs a str
-    directory = os.fspath(directory)
-    resolved = _resolved_download_dirs.get(directory)
-
-    if resolved is None:
-        resolved = os.path.abspath(re.sub("\\\\", "/", directory))
-
-        if len(_resolved_download_dirs) >= 1024:
-            _resolved_download_dirs.clear()
-
-        _resolved_download_dirs[directory] = resolved
-
-    return resolved
 
 
-def progress_due(sent: int, file_size: int, last_reported: int, chunk_size: int) -> bool:
-    """Progress rule: every chunk up to ~100 chunks, then about 100 callbacks per file."""
-    if sent == last_reported:
-        return False
-
-    if not file_size or sent == 0 or sent >= file_size:
-        return True
-
-    return sent - last_reported >= max(chunk_size, file_size // 100)
 
 
-def _download_tier_params(is_bot: bool, is_premium: bool) -> tuple:
-    """Per-account download tier: (pool sessions, workers per session, GetFile rate/s, burst).
-
-    Each chunk is 1 MiB, so the rate in requests/s is also the ceiling in MiB/s.
-    These are the tuned tiers: the base rate starts small (16 rps for bots,
-    so a transfer begins gently under the server's limit, not as a herd) and the
-    pacer then climbs to its high ceiling and holds at the server's limit; on
-    FLOOD_WAIT the rate is cut x0.85 at most once per second, so it converges
-    smoothly just under the limit instead of bursting and dropping. Pool and
-    worker counts (5x3 for bots, 6x4 premium, 5x3 users) set how many
-    concurrent GetFile requests stay in flight; the worker count is still
-    capped by the per-connection in-flight limit no matter what the env
-    override says.
-    """
-
-    def tier_workers(name: str, default: int) -> int:
-        return max(1, min(int(os.environ.get(name, default)), Session.MAX_INFLIGHT_MEDIA))
-
-    if is_bot:
-        return (
-            int(os.environ.get("VEKGRAM_DL_POOL_BOT", 5)),
-            tier_workers("VEKGRAM_DL_WORKERS_BOT", 3),
-            int(os.environ.get("VEKGRAM_DL_RATE_BOT", 16)),
-            int(os.environ.get("VEKGRAM_DL_BURST_BOT", 8)),
-        )
-    if is_premium:
-        return (
-            int(os.environ.get("VEKGRAM_DL_POOL_PREMIUM", 6)),
-            tier_workers("VEKGRAM_DL_WORKERS_PREMIUM", 4),
-            int(os.environ.get("VEKGRAM_DL_RATE_PREMIUM", 150)),
-            int(os.environ.get("VEKGRAM_DL_BURST_PREMIUM", 35)),
-        )
-    return (
-        int(os.environ.get("VEKGRAM_DL_POOL_USER", 5)),
-        tier_workers("VEKGRAM_DL_WORKERS_USER", 3),
-        int(os.environ.get("VEKGRAM_DL_RATE_USER", 8)),
-        int(os.environ.get("VEKGRAM_DL_BURST_USER", 8)),
-    )
 
 
 class Client(Methods):
@@ -692,12 +422,6 @@ class Client(Methods):
             code changes: ``abridged``, ``intermediate``, ``padded``, ``full`` or any
             of the ``*_o`` obfuscated2 variants (default ``padded_o``). A proxy secret
             still overrides this, as before.
-
-        aux_sources (``list``, *optional*):
-            Other started :obj:`Client` instances (extra accounts) whose media sessions
-            big transfers may shard across, e.g. ``aux_sources=[aux]``. Each account keeps
-            its own human-like per-session rate; the main account's paced pool is never
-            diluted by the aux sessions. Used for heavy download/upload workloads.
 
         test_mode (``bool``, *optional*):
             Enable or disable login to the test servers.
@@ -921,17 +645,9 @@ class Client(Methods):
     MEDIA_SESSION_REAP_INTERVAL = 60
 
     MAX_READ_AHEAD_CHUNKS = int(os.environ.get("VEKGRAM_MAX_READ_AHEAD", 64))
-    # chunks resident in memory while their offloaded disk write is in flight;
-    # write-mode downloads count against this tighter budget instead of the
-    # read-ahead one, so 1 MiB parts are not held across executor round-trips
-    # same budget as the read-ahead (64) so write-mode downloads are not
-    # throttled below wzgram's effective in-flight level when many transfers
-    # run at once; the offloaded pwrite still keeps slow disks off the loop
-    MAX_DISK_WRITE_CHUNKS = int(os.environ.get("VEKGRAM_MAX_DISK_WRITE_CHUNKS", 64))
-
     DOWNLOAD_POOL_SIZE = 4  # fallback default
     MEDIA_POOL_CAP = 16
-    MAX_CONCURRENT_TRANSMISSIONS = int(os.environ.get("VEKGRAM_MAX_CONCURRENT_TRANSMISSIONS", 16))
+    MAX_CONCURRENT_TRANSMISSIONS = 16
     MAX_MESSAGE_CACHE_SIZE = 1000
     MAX_TOPIC_CACHE_SIZE = 1000
     MAX_BUSINESS_CONNECTIONS = 512
@@ -991,7 +707,6 @@ class Client(Methods):
         protocol_factory: Optional[Type[TCP]] = None,
         loop: Optional[asyncio.AbstractEventLoop] = None,
         rate_limits: Optional[dict] = None,
-        aux_sources: Optional[list] = None,
         auto_no_updates: Optional[bool] = True
     ):
         super().__init__()
@@ -1027,9 +742,6 @@ class Client(Methods):
         self.sleep_threshold = sleep_threshold
         self.hide_password = hide_password
         self.max_concurrent_transmissions = max_concurrent_transmissions
-        # extra clients (e.g. other bots) whose media sessions shard big
-        # transfers alongside this one - see get_file/save_file
-        self.aux_sources = list(aux_sources) if aux_sources else []
         self.max_message_cache_size = max_message_cache_size
         self.max_listeners = max_listeners
         self.listener_timeout = listener_timeout
@@ -1104,34 +816,13 @@ class Client(Methods):
         self._flood_deadlines = {}
         self._primitives_loop = None
         self._app_config: Optional["raw.base.help.AppConfig"] = None
-        self.cdn_session_pools = {}
-        self._cdn_pool_demand = {}
         self._session_locks = {}
         self._media_sessions_locks = {}
-        self._cdn_sessions_locks = {}
 
-        self.max_concurrent_downloads = int(
-            os.environ.get("VEKGRAM_MAX_CONCURRENT_DOWNLOADS", max_concurrent_transmissions)
-        )
-        self.max_concurrent_uploads = int(
-            os.environ.get("VEKGRAM_MAX_CONCURRENT_UPLOADS", max_concurrent_transmissions)
-        )
-        self.save_file_semaphore = transfer_priority_budget(
-            self.loop, self.max_concurrent_uploads, "uploads"
-        )
-        self.get_file_semaphore = transfer_priority_budget(
-            self.loop, self.max_concurrent_downloads, "downloads"
-        )
-        self.transfer_metrics = TransferMetrics()
+        self.save_file_semaphore = asyncio.Semaphore(self.max_concurrent_transmissions)
+        self.get_file_semaphore = asyncio.Semaphore(self.max_concurrent_transmissions)
 
-        # per-DC fan-out caps by size class, like the official clients' queues
-        # (small/large queue max active operations, split at 20 MB): a human
-        # never streams fifteen files from one DC at once
-        self.dc_small_file_cap = int(os.environ.get("VEKGRAM_DC_SMALL_FILES", 4))
-        self.dc_large_file_cap = int(os.environ.get("VEKGRAM_DC_LARGE_FILES", 2))
-        self.small_file_bytes = int(os.environ.get("VEKGRAM_SMALL_FILE_BYTES", 20 * 1024 * 1024))
-        self._dc_file_slots = {}
-        # wire-shape profile (VEKGRAM_WIRE_PROFILE=1): packet/gap/ping/fan-out stats
+        # wire-shape profile (VEKGRAM_WIRE_PROFILE=1): packet/gap/ping stats
         self.wire_profile = WireProfile() if env_flag("VEKGRAM_WIRE_PROFILE", False) else None
 
         self._session_creation_gate = asyncio.Semaphore(4)
@@ -1177,11 +868,8 @@ class Client(Methods):
 
     @property
     def read_ahead_slots(self) -> asyncio.Semaphore:
-        return transfer_budget(self.MAX_READ_AHEAD_CHUNKS, "read_ahead")
+        return transfer_budget(self.MAX_READ_AHEAD_CHUNKS)
 
-    @property
-    def disk_write_slots(self) -> asyncio.Semaphore:
-        return transfer_budget(self.MAX_DISK_WRITE_CHUNKS, "disk_write")
 
     @property
     def loop(self) -> asyncio.AbstractEventLoop:
@@ -1230,11 +918,6 @@ class Client(Methods):
         # the pacers keep what they learned and rebind their own lock; the shared
         # download cap is a plain semaphore and starts over
         self._transfer_shared.pop("download_in_flight", None)
-        # adaptive per-DC windows hold a Condition - loop-bound, start over
-        for key in [k for k in self._transfer_shared
-                    if isinstance(k, tuple) and k and k[0] == "download_window"]:
-            self._transfer_shared.pop(key, None)
-        self._dc_file_slots = {}
 
         self.updates_watchdog_event = asyncio.Event()
         self.media_pool_reaper_event = asyncio.Event()
@@ -1349,62 +1032,43 @@ class Client(Methods):
             except Exception:
                 log.exception("Media session reaper failed")
 
-    async def _reap_session_pool(self, pools: dict, locks: dict, dc_id: int, now: float, idle_timeout: int) -> int:
-        lock = locks.setdefault(dc_id, asyncio.Lock())
-
-        # T9: never reap a session used within the warm grace, even when the
-        # caller's idle_timeout is shorter
-        idle_timeout = max(idle_timeout, int(env_float("VEKGRAM_MEDIA_WARM_GRACE", 60)))
-
-        async with lock:
-            pool = pools.get(dc_id) or []
-            keep = []
-            reaped = 0
-
-            for session in pool:
-                if session.results or now - session.last_used < idle_timeout:
-                    keep.append(session)
-                    continue
-
-                try:
-                    await session.stop()
-                except Exception:
-                    log.exception("Error stopping idle media session")
-
-                reaped += 1
-
-            if keep:
-                pools[dc_id] = keep
-            else:
-                pools.pop(dc_id, None)
-
-            return reaped
 
     async def reap_media_sessions(self, idle_timeout: Optional[int] = None) -> int:
         """Stop pooled and per-DC sessions unused for longer than *idle_timeout* seconds; the main session is never stopped."""
         if idle_timeout is None:
             idle_timeout = self.MEDIA_SESSION_IDLE_TIMEOUT
 
-        # T9: a session that just finished a transfer stays warm at least
-        # VEKGRAM_MEDIA_WARM_GRACE seconds even when idle_timeout is set lower,
-        # so a burst of files pays the auth handshake once (teleproto keeps
-        # download sessions warm 60 s after a file finishes)
-        idle_timeout = max(idle_timeout, int(env_float("VEKGRAM_MEDIA_WARM_GRACE", 60)))
-
         now = time.monotonic()
         reaped = 0
 
         for dc_id in list(self.media_session_pools):
-            if self._media_pool_users.get(dc_id):
-                continue  # a transfer is drawing from this pool right now
-            reaped += await self._reap_session_pool(
-                self.media_session_pools, self._media_sessions_locks, dc_id, now, idle_timeout
-            )
+            lock = self._media_sessions_locks.setdefault(dc_id, asyncio.Lock())
 
-        for dc_id in list(getattr(self, "cdn_session_pools", {})):
-            reaped += await self._reap_session_pool(
-                self.cdn_session_pools, self._cdn_sessions_locks, dc_id, now, idle_timeout
-            )
+            async with lock:
+                if self._media_pool_users.get(dc_id) and (
+                    getattr(self.me, "is_bot", False) or not getattr(self.me, "is_premium", False)
+                ):
+                    continue
+
+                pool = self.media_session_pools.get(dc_id) or []
+                keep = []
+
+                for session in pool:
+                    if session.results or now - session.last_used < idle_timeout:
+                        keep.append(session)
+                        continue
+
+                    try:
+                        await session.stop()
+                    except Exception:
+                        log.exception("Error stopping idle media session")
+
+                    reaped += 1
+
+                if keep:
+                    self.media_session_pools[dc_id] = keep
+                else:
+                    self.media_session_pools.pop(dc_id, None)
 
         for sessions, is_media in ((self.media_sessions, True), (self.sessions, False)):
             for dc_id, session in list(sessions.items()):
@@ -1915,7 +1579,8 @@ class Client(Methods):
             # background instead of waiting for the watchdog or UpdatesTooLong
             seq = getattr(updates, "seq", None)
             if seq:
-                if self._last_seq is not None and seq > self._last_seq + 1:
+                last_seq = getattr(self, "_last_seq", None)
+                if last_seq is not None and seq > last_seq + 1:
                     self._recover_seq_gap()
                 self._last_seq = seq
 
@@ -2208,46 +1873,17 @@ class Client(Methods):
                 log.warning('[%s] No plugin loaded from "%s"', self.name, root)
 
     async def handle_download(self, packet):
-        file_id, directory, file_name, in_memory, file_size, progress, progress_args = packet[:7]
-        priority = packet[7] if len(packet) > 7 else 0
+        file_id, directory, file_name, in_memory, file_size, progress, progress_args = packet
 
         loop = asyncio.get_running_loop()
-        resume_offsets = None
-        record_fd = None
+        temp_file_path = os.path.abspath(re.sub("\\\\", "/", os.path.join(directory, file_name))) + ".temp"
 
-        # human-like workload jitter: a short think-time, plus a rare heavy
-        # pause between files - only ever adds delay, never speeds anything up
-        await asyncio.sleep(think_time() + workload_pause())
-
-        if not in_memory:
-            directory = resolve_download_dir(directory)
-            temp_file_path = os.path.abspath(re.sub("\\\\", "/", os.path.join(directory, file_name))) + ".temp"
-            sidecar_path = temp_file_path + ".parts"
-
-            if file_size > 0:
-                # chunk offsets already on disk from an interrupted attempt; the
-                # sidecar makes the resume survive a process restart
-                if os.path.exists(sidecar_path):
-                    try:
-                        with open(sidecar_path, "rb") as sidecar:
-                            data = sidecar.read()
-                        resume_offsets = {
-                            struct.unpack_from("<Q", data, at)[0]
-                            for at in range(0, len(data) - 7, 8)
-                        }
-                    except OSError:
-                        resume_offsets = set()
-
-            if resume_offsets is not None and os.path.exists(temp_file_path):
-                # resuming an interrupted attempt: reopen the pre-sized temp file
-                opening = loop.run_in_executor(self.executor, _open_existing_download_file, temp_file_path, file_size)
-            else:
-                # a sidecar without its temp file records chunks that are not on
-                # disk: resuming from it would leave holes, so start over instead
-                resume_offsets = None
-                opening = loop.run_in_executor(
-                    self.executor, open_download_file, directory, temp_file_path, file_size
-                )
+        if in_memory:
+            file = BytesIO()
+        else:
+            opening = loop.run_in_executor(
+                self.executor, open_download_file, directory, temp_file_path, file_size
+            )
 
             try:
                 file = await asyncio.shield(opening)
@@ -2260,93 +1896,46 @@ class Client(Methods):
                 opening.add_done_callback(discard_opened)
                 raise
 
-            if file_size > 0:
-                # the directory exists now (open_download_file created it), so the
-                # sidecar can be opened; it records the offsets already on disk
-                record_fd = os.open(sidecar_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        else:
-            temp_file_path = os.path.abspath(re.sub("\\\\", "/", os.path.join(directory, file_name))) + ".temp"
-            file = BytesIO()
-
-        def _record(offset: int) -> None:
-            if record_fd is not None:
-                try:
-                    os.write(record_fd, struct.pack("<Q", offset))
-                except OSError:
-                    pass
-
         # the temp file is pre-sized, so its length says nothing about what
         # arrived: on disk get_file counts what it writes, in memory every
         # chunk is counted here
         written = [0]
 
         try:
-            # cap how many files stream from this DC at once, by size class
-            # (file_id is None for a few in-memory downloads; those share DC 0)
-            _dc_id = file_id.dc_id if file_id is not None else 0
-            _slot = self._dc_file_slot(_dc_id, file_size)
-            _wp = self.wire_profile
-            _kind = "large" if file_size > self.small_file_bytes else "small"
-
-            if _wp is not None:
-                _wp.record_dc_file(_dc_id, _kind, +1)
-
-            try:
-                async with _slot:
-                    # closed here and not whenever the generator is collected: a write that
-                    # fails mid-download would otherwise keep the transfer slot and its
-                    # read-ahead running past the error
-                    async with contextlib.aclosing(
-                        self.get_file(file_id, file_size, 0, 0, progress, progress_args, priority=priority, _write_file=None if in_memory else file, _resume=resume_offsets, _record=None if in_memory else _record, _written=None if in_memory else written)
-                    ) as chunks:
-                        async for chunk in chunks:
-                            if in_memory:
-                                file.write(chunk)
-                                written[0] += len(chunk)
-            finally:
-                if _wp is not None:
-                    _wp.record_dc_file(_dc_id, _kind, -1)
+            # closed here and not whenever the generator is collected: a write that
+            # fails mid-download would otherwise keep the transfer slot and its
+            # read-ahead running past the error
+            async with contextlib.aclosing(
+                self.get_file(
+                    file_id, file_size, 0, 0, progress, progress_args,
+                    _write_file=None if in_memory else file,
+                    _written=None if in_memory else written,
+                )
+            ) as chunks:
+                async for chunk in chunks:
+                    if in_memory:
+                        file.write(chunk)
+                        written[0] += len(chunk)
 
             if 0 < file_size and written[0] < file_size:
                 raise IncompleteDownload(file_size, written[0])
         except BaseException as e:
-            if not isinstance(e, (pyrogram.StopTransmission, asyncio.CancelledError)):
-                self.transfer_metrics.add("errors")
-
-            if record_fd is not None:
-                os.close(record_fd)
-                record_fd = None
-
             if not in_memory:
-                # a preallocated temp file plus its sidecar is a resumable download:
-                # keep both so the next attempt continues where this one stopped —
-                # except when the server itself ended the file short (or the size
-                # is unknown): there is nothing left to resume, so the partial is
-                # removed, off the loop thread and shielded against a second cancel
-                if file_size <= 0 or isinstance(e, IncompleteDownload):
-                    await asyncio.shield(
-                        loop.run_in_executor(self.executor, discard_download_file, file, temp_file_path)
-                    )
-                else:
-                    file.close()
+                # shielded: a second cancellation must not leave the temp file behind
+                await asyncio.shield(
+                    loop.run_in_executor(self.executor, discard_download_file, file, temp_file_path)
+                )
 
             if isinstance(e, pyrogram.StopTransmission):
                 return None
 
             raise e
         else:
-            if record_fd is not None:
-                os.close(record_fd)
-                record_fd = None
-
             if in_memory:
                 file.name = file_name
                 return file
             else:
                 file_path = os.path.splitext(temp_file_path)[0]
-                # close plus the rename of a multi-GiB temp file, off the loop
-                # thread: both can block on a slow disk and the loop should not
-                # pay for them
                 await loop.run_in_executor(
                     self.executor, finish_download_file, file, temp_file_path, file_path
                 )
@@ -2360,19 +1949,10 @@ class Client(Methods):
         offset: int = 0,
         progress: Optional[Callable] = None,
         progress_args: tuple = (),
-        priority: int = 0,
         _write_file: object = None,
-        _resume: Optional[set] = None,
-        _record: Optional[Callable] = None,
         _written: Optional[List[int]] = None,
     ) -> AsyncGenerator[bytes, None]:
-        sem = self.get_file_semaphore
-        # a plain asyncio.Semaphore injected in place of ours takes no priority
-        queue_started = time.monotonic()
-        async with (sem.acquire(priority) if isinstance(sem, PrioritySemaphore) else sem):
-            self.transfer_metrics.add(
-                "download_queue_wait_seconds", time.monotonic() - queue_started
-            )
+        async with self.get_file_semaphore:
             file_type = file_id.file_type
 
             if file_type == FileType.CHAT_PHOTO:
@@ -2430,7 +2010,7 @@ class Client(Methods):
 
                 sent = min(sent, file_size) if file_size else sent
 
-                if not progress_due(sent, file_size, _last_reported, chunk_size):
+                if sent == _last_reported:
                     return
 
                 _last_reported = sent
@@ -2454,312 +2034,129 @@ class Client(Methods):
 
             dc_id = file_id.dc_id
             pool_lease = contextlib.AsyncExitStack()
-            cdn_lease = contextlib.AsyncExitStack()
-            _paced_early = False
-            _active_key = None
 
             try:
                 _is_bot = self.me.is_bot if hasattr(self.me, 'is_bot') else False
                 _is_premium = self.me.is_premium if hasattr(self.me, 'is_premium') else False
 
-                dl_pool_size, dl_workers_per_session, dl_rate, dl_burst = _download_tier_params(
-                    _is_bot, _is_premium
-                )
+                if _is_bot:
+                    dl_pool_size = int(os.environ.get("VEKGRAM_DL_POOL_BOT", 5))
+                    dl_workers_per_session = int(os.environ.get("VEKGRAM_DL_WORKERS_BOT", 3))
+                    dl_rate = int(os.environ.get("VEKGRAM_DL_RATE_BOT", 16))
+                    dl_burst = int(os.environ.get("VEKGRAM_DL_BURST_BOT", 8))
+                elif _is_premium:
+                    dl_pool_size = int(os.environ.get("VEKGRAM_DL_POOL_PREMIUM", 6))
+                    dl_workers_per_session = int(os.environ.get("VEKGRAM_DL_WORKERS_PREMIUM", 4))
+                    dl_rate = int(os.environ.get("VEKGRAM_DL_RATE_PREMIUM", 150))
+                    dl_burst = int(os.environ.get("VEKGRAM_DL_BURST_PREMIUM", 35))
+                else:
+                    dl_pool_size = int(os.environ.get("VEKGRAM_DL_POOL_USER", 5))
+                    dl_workers_per_session = int(os.environ.get("VEKGRAM_DL_WORKERS_USER", 3))
+                    dl_rate = int(os.environ.get("VEKGRAM_DL_RATE_USER", 8))
+                    dl_burst = int(os.environ.get("VEKGRAM_DL_BURST_USER", 8))
 
                 total_chunks = math.ceil((file_size - offset_bytes) / chunk_size)
-                # vary the per-file pool by ±1: exact pool sizes are a fingerprint
-                pool_size = pool_size_jitter(min(dl_pool_size, total_chunks))
+                pool_size = min(dl_pool_size, total_chunks)
                 needs_pool = min(total, total_chunks) > 1
-                _paced_early = _is_bot or not _is_premium
-                pool_has_aux = False
-
+                _paced = _is_bot or not _is_premium
                 if needs_pool:
-                    if _paced_early:
-                        # leave the sessions already demanded by transfers that
-                        # are running on this DC, so a new file does not crowd
-                        # them out of the pool cap
+                    if _paced:
                         pool_size = max(0, pool_size - self._media_pool_demand.get(dc_id, 0))
-
                     pool_task = await pool_lease.enter_async_context(
                         self._media_pool(dc_id, pool_size)
                     )
-
-                    # aux sources: other accounts shard the same file's parts, so
-                    # each account runs a modest per-session rate (human-like)
-                    # while the aggregate throughput scales with the account count
-                    for other in getattr(self, "aux_sources", None) or []:
-                        try:
-                            extra = await other._get_media_session_pool(dc_id, pool_size)
-                        except Exception:
-                            continue
-
-                        for extra_session in extra or []:
-                            if all(extra_session is not x for x in await pool_task):
-                                pool_task = _as_task(list(await pool_task) + [extra_session])
-                                pool_has_aux = True
 
                 session = await self.get_session(dc_id, is_media=True)
 
                 _write_mode = _write_file is not None and file_size > 0
                 _write_fd = _write_file.fileno() if _write_mode else -1
-                # resume only makes sense when chunks land on disk at known offsets
-                _resume = _resume if _write_mode else None
-                if _written is not None and _resume:
-                    # chunks a previous attempt already put on disk count as written
-                    _written[0] += sum(
-                        min(chunk_size, file_size - at) if file_size > 0 else chunk_size
-                        for at in _resume
-                    )
                 data_ready = asyncio.Event()
-                # paced transfers each own two read-ahead slots outside the
-                # shared budget and hold at most a quarter of it, so one paused
-                # stream cannot starve the others
                 buffer_slots = ReadAhead(
                     self.read_ahead_slots,
                     max(ReadAhead.OWN_SLOTS, self.MAX_READ_AHEAD_CHUNKS // 4)
-                    if _paced_early and not _write_mode else None,
-                    ReadAhead.OWN_SLOTS if _paced_early else 0,
+                    if _paced and not _write_mode else None,
+                    ReadAhead.OWN_SLOTS if _paced else 0
                 )
-                # write-mode downloads draw from the tighter disk budget: a
-                # chunk stays resident until its offloaded pwrite completes
-                disk_slots = ReadAhead(self.disk_write_slots)
                 received = {}
                 work = asyncio.Queue()
                 tasks = []
-                # chunk writes offloaded to the executor; awaited before the
-                # generator exits so no write/record is lost on cancellation
-                _pending_writes = set()
                 _done_count = 0
                 _total_chunks = 0
-                # bots and plain users are paced; premium users have the
-                # bandwidth and are left unpaced
-                _paced = _is_bot or not _is_premium
-                if _paced:
-                    # one pacer per (client, DC): parallel transfers on the same
-                    # DC share the quota instead of multiplying it into a flood
-                    # herd, while different DCs stay isolated - a pacer shared
-                    # across DCs would let one DC's floods drag every other DC's
-                    # rate down (this is what made DC 5/1 files crawl)
-                    _getfile_rate = self._transfer_shared.setdefault(
-                        ("download_pacer", dc_id),
-                        AdaptiveBucket(rate=dl_rate, ceiling=max(dl_rate, 150), burst=dl_burst),
-                    )
-                    # T4: adaptive per-DC in-flight window (tdesktop
-                    # download_manager_mtproto style: grows on success, halves on
-                    # flood/timeout) instead of a fixed semaphore when enabled
-                    if env_flag("VEKGRAM_DL_ADAPTIVE_WINDOW", True):
-                        _window = self._transfer_shared.setdefault(
-                            ("download_window", dc_id),
-                            AdaptiveWindow(
-                                dl_pool_size * dl_workers_per_session,
-                                int(env_float("VEKGRAM_DL_WINDOW_MAX", 24)),
-                            ),
-                        )
-                        _in_flight = None
-                    else:
-                        _window = None
-                        _in_flight = self._transfer_shared.setdefault(
-                            "download_in_flight",
-                            asyncio.Semaphore(max(1, dl_pool_size * dl_workers_per_session)),
-                        )
-                    # T3: count active paced files on this DC so each gets a fair
-                    # share of the window instead of the first file taking all
-                    _active_key = ("dl_active", dc_id)
-                    self._transfer_shared[_active_key] = self._transfer_shared.get(_active_key, 0) + 1
-                    _active_dc_files = self._transfer_shared[_active_key]
-                else:
-                    _getfile_rate = AdaptiveBucket(
-                        rate=dl_rate, ceiling=max(dl_rate, 150), burst=dl_burst
-                    )
-                    _in_flight = None
-                    _window = None
-                    _active_dc_files = 1
-                # fresh per file: one file's flood episode must not mute or
-                # delay another file's logging/ pacing state
-                _dl_flood_gate = FloodWaitGate()
-
-                def _chunk_timeout(offset: int) -> float:
-                    # T6: the last two chunks of a known-size file get a short
-                    # deadline - the finish must not wait a full media timeout
-                    # on one straggler
-                    if file_size > 0 and offset >= file_size - 2 * chunk_size:
-                        return min(tail_timeout_s(), Session.MEDIA_WAIT_TIMEOUT)
-
-                    return Session.MEDIA_WAIT_TIMEOUT
-
-                async def _invoke_chunk(offset: int, session, at: int, retries: int, timeout: float, pool):
-                    """One GetFile, speculatively re-issued on another pool session if
-                    it stays slow past VEKGRAM_PART_SLOW_S (T1) - a stalled tail
-                    chunk must not block the file's finish (teleproto
-                    requestDeadlineMs, gotd #2051, tdlib part restart)."""
-                    query = raw.functions.upload.GetFile(
-                        location=location, offset=offset, limit=chunk_size,
-                        cdn_supported=True,
-                    )
-                    slow = part_slow_s()
-
-                    if slow <= 0 or len(pool) <= 1:
-                        return await session.invoke(
-                            query, retries=retries, timeout=timeout, sleep_threshold=0
-                        )
-
-                    loop = asyncio.get_running_loop()
-                    deadline = loop.time() + timeout
-                    tasks = {
-                        asyncio.ensure_future(
-                            session.invoke(query, retries=retries, timeout=timeout, sleep_threshold=0)
-                        )
-                    }
-                    speculated = 0
-                    done = set()
-
-                    while True:
-                        remaining = deadline - loop.time()
-
-                        if remaining <= 0:
-                            break
-
-                        wait_s = min(slow, remaining) if speculated == 0 else remaining
-                        done, _ = await asyncio.wait(
-                            tasks, timeout=wait_s, return_when=asyncio.FIRST_COMPLETED
-                        )
-
-                        if done:
-                            break
-
-                        if speculated < 2:
-                            speculated += 1
-                            other = pool[(at + speculated) % len(pool)]
-
-                            if other is session and len(pool) > 1:
-                                other = pool[(at + speculated + 1) % len(pool)]
-
-                            tasks.add(
-                                asyncio.ensure_future(
-                                    other.invoke(
-                                        query, retries=1,
-                                        timeout=max(1.0, remaining), sleep_threshold=0
-                                    )
-                                )
-                            )
-
-                    winner = next(iter(done)) if done else None
-
-                    for t in tasks:
-                        if t is not winner:
-                            t.cancel()
-
-                    if winner is None:
-                        raise TimeoutError("Request timed out")
-
-                    return winner.result()
+                _getfile_rate = self._transfer_shared.setdefault(
+                    "download_pacer",
+                    AdaptiveBucket(rate=dl_rate, ceiling=max(dl_rate, 150), burst=dl_burst)
+                )
+                _in_flight = self._transfer_shared.setdefault(
+                    "download_in_flight",
+                    asyncio.Semaphore(max(1, dl_pool_size * dl_workers_per_session))
+                ) if _paced else contextlib.nullcontext()
 
                 async def _worker(pool, at):
                     nonlocal _done_count
                     session = pool[at % len(pool)]
-                    # a chunk bound for disk stays resident until its offloaded
-                    # pwrite completes, so write-mode draws the tighter budget
-                    slots = disk_slots if _write_mode else buffer_slots
                     while True:
-                        await slots.acquire()
+                        await buffer_slots.acquire()
 
                         try:
                             offset = work.get_nowait()
                         except asyncio.QueueEmpty:
-                            slots.release()
+                            buffer_slots.release()
                             return
 
                         try:
-                            flood_retries = 0
-                            busy = 0
                             slept = 0.0
+                            busy = 0
                             drops = 0
                             retries = 1
-                            short_retries = 0
-                            migrated = 0
 
                             while True:
                                 if _paced:
                                     await _getfile_rate.acquire()
 
                                 try:
-                                    if _window is not None:
-                                        await _window.acquire()
-
-                                    try:
-                                        # T6: a tail chunk gets one attempt at its short
-                                        # deadline - the worker loop (with session
-                                        # rotation) drives the retries, so invoke's own
-                                        # exponential backoff cannot park the finish
-                                        t_timeout = _chunk_timeout(offset)
-                                        t_retries = 1 if t_timeout < Session.MEDIA_WAIT_TIMEOUT else retries
-                                        r = await _invoke_chunk(
-                                            offset, session, at, t_retries, t_timeout, pool
+                                    async with _in_flight:
+                                        r = await session.invoke(
+                                            raw.functions.upload.GetFile(
+                                                location=location,
+                                                offset=offset,
+                                                limit=chunk_size,
+                                            ),
+                                            retries=retries,
+                                            timeout=Session.MEDIA_WAIT_TIMEOUT,
+                                            sleep_threshold=0,
                                         )
-                                    finally:
-                                        if _window is not None:
-                                            await _window.release()
-
-                                    if _window is not None:
-                                        await _window.on_success()
-
-                                    # T5: a short read before the known end of the file is
-                                    # a server hiccup, not EOF - retry the same chunk
-                                    # (teleproto: "a short intermediate response triggers a
-                                    # retry, not a silently truncated output file")
-                                    if (
-                                        isinstance(r, raw.types.upload.File)
-                                        and file_size > 0
-                                        and 0 < len(r.bytes) < chunk_size
-                                        and offset + len(r.bytes) < file_size
-                                        and short_retries < 2
-                                    ):
-                                        short_retries += 1
-                                        continue
-
                                     break
-                                except (FileMigrate, NetworkMigrate) as e:
-                                    # T7: the file moved to another DC - re-issue this
-                                    # chunk on a media session of the new DC and keep
-                                    # the progress made so far (core.telegram.org/api/files)
-                                    new_dc = int(getattr(e, "value", 0) or 0)
+                                except (FloodWait, FloodPremiumWait) as e:
+                                    amount = e.value
 
-                                    if new_dc and new_dc != session.dc_id and migrated < 3:
-                                        migrated += 1
-                                        log.info(
-                                            '[%s] File moved to DC %s, continuing there',
-                                            self.name, new_dc,
-                                        )
-                                        session = await self.get_session(new_dc, is_media=True)
-                                        continue
+                                    if amount > 30 or slept + amount > 30 * Session.MAX_RETRIES:
+                                        raise
 
-                                    raise
+                                    slept += amount
+                                    _getfile_rate.on_flood()
+                                    log.warning(
+                                        '[%s] Waiting for %s seconds before continuing (required by "upload.GetFile")',
+                                        self.name, amount,
+                                    )
+                                    await asyncio.sleep(amount)
                                 except (InternalServerError, ServiceUnavailable) as e:
-                                    # the DC is busy: cut this DC's shared pacer and
-                                    # back off 1, 2, 4, ... 30 s, for up to
-                                    # 30 * MAX_RETRIES s per part, instead of letting
-                                    # one 503 end the whole file after the retries
                                     amount = min(2 ** busy, 30)
 
                                     if slept + amount > 30 * Session.MAX_RETRIES:
                                         raise
 
                                     busy += 1
+
+                                    if _paced:
+                                        session = pool[(at + busy) % len(pool)]
                                     slept += amount
                                     _getfile_rate.on_flood()
-
-                                    if _window is not None:
-                                        await _window.on_flood()
-
                                     log.warning(
                                         '[%s] Retrying "upload.GetFile" in %s seconds due to: %s',
                                         self.name, amount, e,
                                     )
-                                    await asyncio.sleep(amount + flood_wait_jitter(amount))
-                                except (OSError, TimeoutError) as e:
-                                    if _window is not None and isinstance(e, TimeoutError):
-                                        await _window.on_flood()
-
+                                    await asyncio.sleep(amount)
+                                except (OSError, TimeoutError):
                                     if not _paced:
                                         if retries > 1:
                                             raise
@@ -2772,59 +2169,18 @@ class Client(Methods):
                                     if drops >= Session.MAX_RETRIES:
                                         raise
 
-                                    # a dropped connection is retried on another
-                                    # session of the pool, with a small retry budget
-                                    # per drop so it is not reset for good
                                     retries = 2
-                                    session = pool[(at + drops) % len(pool)]
-                                    continue
-                                except (FloodWait, FloodPremiumWait) as e:
-                                    amount = e.value
-
-                                    if flood_retries >= Session.MAX_RETRIES:
-                                        raise
-
-                                    flood_retries += 1
-                                    if _paced and len(pool) > 1:
-                                        # re-fire the retry on another session of the
-                                        # pool so flooded workers do not pile onto one
-                                        session = pool[(at + flood_retries) % len(pool)]
-                                    self.transfer_metrics.add("flood_waits")
-                                    self.transfer_metrics.add("flood_wait_seconds", amount)
-                                    self.transfer_metrics.add("retries")
-                                    _getfile_rate.on_flood()
-
-                                    if _window is not None:
-                                        await _window.on_flood()
-
-                                    # the pacer's on_flood already cut the rate and
-                                    # every worker re-acquires it before the retry,
-                                    # so the re-fire is paced, not a herd. The gate's
-                                    # arm() only keeps the log to one warning per
-                                    # episode. wzgram sleeps exactly the server-asked
-                                    # amount - a shared deadline plus jitter only
-                                    # adds delay on top of the full wait.
-                                    warn = await _dl_flood_gate.arm(amount)
-                                    (log.warning if warn else log.debug)(
-                                        '[%s] Waiting for %s seconds before continuing (required by "upload.GetFile")',
-                                        self.name, amount,
-                                    )
-                                    await asyncio.sleep(amount + flood_wait_jitter(amount))
                         except BaseException:
-                            slots.release()
+                            buffer_slots.release()
                             raise
 
                         _getfile_rate.on_success()
                         chunk_data = r.bytes
-                        self.transfer_metrics.add("download_bytes", len(chunk_data))
                         r = None
 
                         if _write_mode:
-                            # off the loop thread: a blocking pwrite would stall
-                            # every other session on a slow disk; the sidecar
-                            # record rides along inside the same unit
-                            await _offload_write(self.loop, self.executor, _write_fd, chunk_data, offset, record=_record, pending=_pending_writes)
-                            slots.release()
+                            write_at(_write_fd, chunk_data, offset)
+                            buffer_slots.release()
 
                             if _written is not None:
                                 _written[0] += len(chunk_data)
@@ -2841,7 +2197,7 @@ class Client(Methods):
                             return
 
                 async def _launch(start):
-                    nonlocal _total_chunks, _done_count
+                    nonlocal _total_chunks
                     chunks_needed = min(
                         total - 1,
                         math.ceil((file_size - start) / chunk_size),
@@ -2852,7 +2208,7 @@ class Client(Methods):
 
                     pool = await pool_task
 
-                    if _paced and not pool_has_aux:
+                    if _paced:
                         pool = pool[:dl_pool_size]
 
                     n_sessions = len(pool)
@@ -2862,47 +2218,14 @@ class Client(Methods):
 
                     _total_chunks = chunks_needed
 
-                    # T3: fair share - with N paced files active on this DC, each
-                    # file gets base//N workers (min 2), so one big file's herd
-                    # cannot starve the others' tails (tdlib ResourceManager
-                    # priorities, gotd #1878 scheduler)
-                    base_workers = dl_pool_size * dl_workers_per_session
-
-                    if _paced and env_flag("VEKGRAM_DL_FAIR_SHARE", True):
-                        fair_workers = max(2, base_workers // max(1, _active_dc_files))
-                    else:
-                        fair_workers = base_workers
-
-                    n_workers = min(fair_workers, chunks_needed)
-
-                    pending = []
-
                     for i in range(chunks_needed):
-                        at = start + i * chunk_size
-
-                        if _resume is not None and at in _resume:
-                            # already on disk from an earlier attempt: count it done,
-                            # never ask the server for it again
-                            _done_count += 1
-                        else:
-                            pending.append(at)
-
-                    # T2: when the file is about one or two windows big, ask for the
-                    # LAST chunks first - the finish must not queue behind
-                    # mid-file stragglers (head-of-line blocking at the tail)
-                    if (
-                        env_flag("VEKGRAM_TAIL_FIRST", True)
-                        and 0 < len(pending) <= 2 * n_workers
-                    ):
-                        k = min(n_workers, max(1, len(pending) - 1))
-                        pending = pending[-k:] + pending[:-k]
-
-                    for at in pending:
-                        work.put_nowait(at)
+                        work.put_nowait(start + i * chunk_size)
 
                     started = [
                         asyncio.ensure_future(_worker(pool, i))
-                        for i in range(n_workers)
+                        for i in range(
+                            min(dl_pool_size * dl_workers_per_session, chunks_needed)
+                        )
                     ]
 
                     for t in started:
@@ -2933,116 +2256,38 @@ class Client(Methods):
                     if started:
                         await asyncio.gather(*started, return_exceptions=True)
 
-                    if _pending_writes:
-                        await asyncio.gather(*list(_pending_writes), return_exceptions=True)
-
                     buffer_slots.release_all()
-                    disk_slots.release_all()
-
-                _resumed_first = _resume is not None and offset_bytes in _resume
-
-                if _write_mode and not _resumed_first:
-                    # the first chunk is fetched outside the worker pool; it draws
-                    # a disk slot itself so resident chunks stay inside the shared
-                    # budget no matter how many transfers run at once (released
-                    # after its write, or by release_all on any drop path)
-                    await disk_slots.acquire()
 
                 try:
-                    if _resumed_first:
-                        # the first chunk is already on disk: no request, no rewrite
-                        r = raw.types.upload.File(
-                            type=raw.types.storage.FilePartial(),
-                            mtime=0,
-                            bytes=b"",
-                        )
-                    else:
-                        first_flood_retries = 0
-                        first_short = 0
-                        first_migrated = 0
-                        while True:
-                            if _paced:
-                                await _getfile_rate.acquire()
-
-                            try:
-                                r = await session.invoke(
-                                    raw.functions.upload.GetFile(
-                                        location=location,
-                                        offset=offset_bytes,
-                                        limit=chunk_size,
-                                        cdn_supported=True,
-                                    ),
-                                    timeout=_chunk_timeout(offset_bytes),
-                                    sleep_threshold=0
-                                )
-
-                                # T5: short read before the known end is a hiccup, retry
-                                if (
-                                    isinstance(r, raw.types.upload.File)
-                                    and file_size > 0
-                                    and 0 < len(r.bytes) < chunk_size
-                                    and offset_bytes + len(r.bytes) < file_size
-                                    and first_short < 2
-                                ):
-                                    first_short += 1
-                                    continue
-
-                                _getfile_rate.on_success()
-                                break
-                            except (FileMigrate, NetworkMigrate) as e:
-                                # T7: continue the first chunk on a session of the new DC
-                                new_dc = int(getattr(e, "value", 0) or 0)
-
-                                if new_dc and new_dc != session.dc_id and first_migrated < 3:
-                                    first_migrated += 1
-                                    session = await self.get_session(new_dc, is_media=True)
-                                    continue
-
-                                raise
-                            except (FloodWait, FloodPremiumWait) as e:
-                                if first_flood_retries >= Session.MAX_RETRIES:
-                                    raise
-                                first_flood_retries += 1
-                                self.transfer_metrics.add("flood_waits")
-                                self.transfer_metrics.add("flood_wait_seconds", e.value)
-                                self.transfer_metrics.add("retries")
-                                _getfile_rate.on_flood()
-                                amount = e.value
-                                warn = await _dl_flood_gate.arm(amount)
-                                (log.warning if warn else log.debug)(
-                                    '[%s] Waiting for %s seconds before continuing (required by "upload.GetFile")',
-                                    self.name, amount,
-                                )
-                                await asyncio.sleep(amount + flood_wait_jitter(amount))
+                    r = await session.invoke(
+                        raw.functions.upload.GetFile(
+                            location=location,
+                            offset=offset_bytes,
+                            limit=chunk_size
+                        ),
+                        timeout=Session.MEDIA_WAIT_TIMEOUT,
+                        sleep_threshold=30
+                    )
                 except BaseException:
                     await _drop_prefetch()
                     raise
 
                 if isinstance(r, raw.types.upload.File):
                     first_chunk = r.bytes
-                    self.transfer_metrics.add("download_bytes", len(first_chunk))
                     r = None
 
                     try:
                         yield first_chunk
-                        if _write_file is not None and not _resumed_first:
-                            if _write_mode:
-                                # write at this chunk's offset, before it advances
-                                await _offload_write(self.loop, self.executor, _write_fd, first_chunk, offset_bytes, pending=_pending_writes)
-                                disk_slots.release()
-
-                                if _written is not None:
-                                    _written[0] += len(first_chunk)
-                            else:
-                                _write_file.seek(0)
-                                _write_file.write(first_chunk)
-
-                                if _written is not None:
-                                    _written[0] += len(first_chunk)
                         current += 1
                         offset_bytes += chunk_size
+                        if _write_file is not None:
+                            _write_file.seek(0)
+                            _write_file.write(first_chunk)
 
-                        first_len = min(chunk_size, file_size) if _resumed_first else len(first_chunk)
+                            if _written is not None:
+                                _written[0] += len(first_chunk)
+
+                        first_len = len(first_chunk)
                         first_chunk = None
 
                         await _report(offset_bytes)
@@ -3051,19 +2296,6 @@ class Client(Methods):
                         raise
 
                     if not first_len or first_len < chunk_size or current >= total:
-                        # T5: short first chunk before the known end = truncated
-                        # stream, fail loudly in memory mode (disk mode is checked
-                        # by handle_download's IncompleteDownload)
-                        if (
-                            first_len
-                            and first_len < chunk_size
-                            and file_size > 0
-                            and offset_bytes - chunk_size + first_len < file_size
-                            and not _write_mode
-                        ):
-                            await _drop_prefetch()
-                            raise IncompleteDownload(file_size, offset_bytes - chunk_size + first_len)
-
                         await _drop_prefetch()
                         return
 
@@ -3075,7 +2307,6 @@ class Client(Methods):
                                     location=location,
                                     offset=offset_bytes,
                                     limit=chunk_size,
-                                    cdn_supported=True,
                                 ),
                                 timeout=Session.MEDIA_WAIT_TIMEOUT,
                                 sleep_threshold=30,
@@ -3085,7 +2316,7 @@ class Client(Methods):
                                 return
                             yield chunk
                             if _write_file is not None:
-                                await _offload_write(self.loop, self.executor, _write_file.fileno(), chunk, offset_bytes, pending=_pending_writes)
+                                _write_file.write(chunk)
 
                                 if _written is not None:
                                     _written[0] += len(chunk)
@@ -3105,25 +2336,6 @@ class Client(Methods):
                         tasks = await _launch(offset_bytes)
 
                     _reported_count = -1
-                    _last_done = _done_count
-                    _last_progress = time.monotonic()
-
-                    def _watchdog() -> None:
-                        # T10: fail only on zero progress - a part may overrun its
-                        # own deadline while the transfer as a whole still moves
-                        nonlocal _last_done, _last_progress
-
-                        if _done_count != _last_done:
-                            _last_done = _done_count
-                            _last_progress = time.monotonic()
-                            return
-
-                        limit = stall_s()
-
-                        if limit > 0 and time.monotonic() - _last_progress > limit:
-                            raise TimeoutError(
-                                f"Download stalled: no chunk completed for {limit:.0f}s"
-                            )
 
                     try:
                         while current < total:
@@ -3143,7 +2355,6 @@ class Client(Methods):
                                 except asyncio.TimeoutError:
                                     pass
                                 data_ready.clear()
-                                _watchdog()
 
                                 if _done_count != _reported_count:
                                     _reported_count = _done_count
@@ -3158,20 +2369,9 @@ class Client(Methods):
                                             if exc is not None:
                                                 raise exc
                                     if all(t.done() for t in tasks):
-                                        # T5: every worker exited but the expected offset
-                                        # never arrived - with a known size that is a
-                                        # truncated file, fail loudly instead of ending
-                                        # the stream short
-                                        if file_size > 0 and offset_bytes < file_size:
-                                            raise IncompleteDownload(file_size, offset_bytes)
-
                                         return
-                                    try:
-                                        await asyncio.wait_for(data_ready.wait(), 1.0)
-                                    except asyncio.TimeoutError:
-                                        pass
+                                    await data_ready.wait()
                                     data_ready.clear()
-                                    _watchdog()
 
                                 chunk = received.pop(offset_bytes)
                                 buffer_slots.release()
@@ -3182,44 +2382,23 @@ class Client(Methods):
                                 await _report(offset_bytes)
 
                                 if len(chunk) < chunk_size or current >= total:
-                                    # T5: a short chunk before the known end means the
-                                    # stream is truncated - say so, don't return quietly
-                                    if (
-                                        len(chunk) < chunk_size
-                                        and file_size > 0
-                                        and offset_bytes - chunk_size + len(chunk) < file_size
-                                    ):
-                                        raise IncompleteDownload(
-                                            file_size, offset_bytes - chunk_size + len(chunk)
-                                        )
-
                                     return
                     finally:
                         for t in tasks:
                             if not t.done():
                                 t.cancel()
-                        if tasks:
-                            await asyncio.gather(*tasks, return_exceptions=True)
-                        if _pending_writes:
-                            # let writes already in the executor finish (and
-                            # record) before the file/sidecar are closed
-                            await asyncio.gather(*list(_pending_writes), return_exceptions=True)
                         buffer_slots.release_all()
-                        disk_slots.release_all()
 
                 elif isinstance(r, raw.types.upload.FileCdnRedirect):
                     await _drop_prefetch()
 
-                    # a fresh flat token bucket per file: the CDN path never
-                    # ramps above the tier's base rate (no climb-into-flood),
-                    # and being per-file it is never dragged down by floods on
-                    # other DCs' files
+                    cdn_session = await self.get_session(
+                        r.dc_id, is_media=True, is_cdn=True, temporary=True
+                    )
                     _cdn_rate = TokenBucket(rate=dl_rate, burst=dl_burst)
-                    _cdn_flood_gate = FloodWaitGate()  # fresh per file, like the CDN pacer
                     _report_tasks = set()
                     _stop_requested = False
                     _cdn_hashes = {h.offset: h for h in r.file_hashes}
-                    _hashes_lock = asyncio.Lock()
 
                     async def _hashes_covering(start: int, length: int) -> list:
                         covering = []
@@ -3229,21 +2408,15 @@ class Client(Methods):
                             h = _cdn_hashes.pop(at, None)
 
                             if h is None:
-                                # parallel workers race for the same missing span;
-                                # one fetches it, the rest reuse what landed
-                                async with _hashes_lock:
-                                    h = _cdn_hashes.pop(at, None)
+                                for fetched in await session.invoke(
+                                    raw.functions.upload.GetCdnFileHashes(
+                                        file_token=r.file_token,
+                                        offset=at
+                                    )
+                                ):
+                                    _cdn_hashes[fetched.offset] = fetched
 
-                                    if h is None:
-                                        for fetched in await session.invoke(
-                                            raw.functions.upload.GetCdnFileHashes(
-                                                file_token=r.file_token,
-                                                offset=at
-                                            )
-                                        ):
-                                            _cdn_hashes[fetched.offset] = fetched
-
-                                        h = _cdn_hashes.pop(at, None)
+                                h = _cdn_hashes.pop(at, None)
 
                                 CDNFileHashMismatch.check(
                                     h is not None,
@@ -3255,301 +2428,8 @@ class Client(Methods):
 
                         return covering
 
-                    # One GetCdnFile per round trip caps a CDN download at one
-                    # chunk per RTT; when the size is known, fetch the remaining
-                    # chunks on parallel workers, the way the direct path above
-                    # does. The CDN session's own in-flight cap and _cdn_rate
-                    # still bound how many requests are actually on the wire.
-                    cdn_chunks = (
-                        min(total, math.ceil((file_size - offset_bytes) / chunk_size))
-                        if file_size > 0 else 0
-                    )
-                    cdn_tasks = []
-
-                    # One CDN connection caps in-flight GetCdnFile at MAX_INFLIGHT_MEDIA;
-                    # spread the workers over a pool of CDN sessions. The pool is kept
-                    # per DC across transfers: every session costs a full auth-key
-                    # handshake, which a per-file pool would pay again on every download.
-                    # _cdn_rate still bounds the total request rate.
-                    cdn_pool_n = min(dl_pool_size, cdn_chunks) if cdn_chunks > 1 else 1
-                    cdn_pool_task = await cdn_lease.enter_async_context(
-                        self._cdn_pool(r.dc_id, cdn_pool_n)
-                    )
-                    cdn_pool = await cdn_pool_task
-
-                    if not cdn_pool:
-                        raise OSError(f"No CDN session available for DC {r.dc_id}")
-
-                    cdn_session = cdn_pool[0]
-
-                    # Prefetch the hash windows up front instead of letting the first
-                    # worker of every span fetch them under a lock mid-transfer.
-                    if file_size > 0 and not r.file_hashes:
-                        at = offset_bytes
-
-                        while at < file_size:
-                            fetched = await session.invoke(
-                                raw.functions.upload.GetCdnFileHashes(
-                                    file_token=r.file_token,
-                                    offset=at
-                                )
-                            )
-
-                            if not fetched:
-                                break
-
-                            for h in fetched:
-                                _cdn_hashes[h.offset] = h
-
-                            nxt = fetched[-1].offset + fetched[-1].limit
-
-                            if nxt <= at:
-                                break
-
-                            at = nxt
-
                     try:
-                        if cdn_chunks > 1:
-                            cdn_work = asyncio.Queue()
-                            cdn_received = {}
-                            cdn_ready = asyncio.Event()
-                            _cdn_done = 0
-                            _reupload_lock = asyncio.Lock()
-                            _reupload_done = asyncio.Event()
-                            _reupload_done.set()
-
-                            for i in range(cdn_chunks):
-                                at = offset_bytes + i * chunk_size
-
-                                if _resume is not None and at in _resume:
-                                    _cdn_done += 1
-                                else:
-                                    cdn_work.put_nowait(at)
-
-                            async def _cdn_worker(sess):
-                                nonlocal _cdn_done
-                                slots = disk_slots if _write_mode else buffer_slots
-
-                                while True:
-                                    await slots.acquire()
-
-                                    try:
-                                        at = cdn_work.get_nowait()
-                                    except asyncio.QueueEmpty:
-                                        slots.release()
-                                        return
-
-                                    try:
-                                        flood_retries = 0
-
-                                        while True:
-                                            await _reupload_done.wait()
-                                            await _cdn_rate.acquire()
-
-                                            try:
-                                                r2 = await sess.invoke(
-                                                    raw.functions.upload.GetCdnFile(
-                                                        file_token=r.file_token,
-                                                        offset=at,
-                                                        limit=chunk_size
-                                                    ),
-                                                    timeout=Session.MEDIA_WAIT_TIMEOUT,
-                                                    sleep_threshold=0,
-                                                )
-                                            except (FloodWait, FloodPremiumWait) as e:
-                                                amount = e.value
-
-                                                if flood_retries >= Session.MAX_RETRIES:
-                                                    raise
-
-                                                flood_retries += 1
-                                                self.transfer_metrics.add("flood_waits")
-                                                self.transfer_metrics.add(
-                                                    "flood_wait_seconds", amount
-                                                )
-                                                self.transfer_metrics.add("retries")
-                                                # a flat token bucket has no rate to cut on
-                                                # flood; arm() only keeps the log to one
-                                                # warning per episode, and the sleep is the
-                                                # plain server-asked amount
-                                                warn = await _cdn_flood_gate.arm(amount)
-                                                (log.warning if warn else log.debug)(
-                                                    '[%s] Waiting for %s seconds before continuing (required by "upload.GetCdnFile")',
-                                                    self.name, amount,
-                                                )
-                                                await asyncio.sleep(amount + flood_wait_jitter(amount))
-                                                continue
-
-                                            if isinstance(r2, raw.types.upload.CdnFileReuploadNeeded):
-                                                # one worker reuploads while the rest wait on the event
-                                                async with _reupload_lock:
-                                                    _reupload_done.clear()
-                                                    try:
-                                                        try:
-                                                            await session.invoke(
-                                                                raw.functions.upload.ReuploadCdnFile(
-                                                                    file_token=r.file_token,
-                                                                    request_token=r2.request_token
-                                                                )
-                                                            )
-                                                        except VolumeLocNotFound:
-                                                            return
-                                                    finally:
-                                                        _reupload_done.set()
-                                                continue
-
-                                            # a flat token bucket never ramps, so
-                                            # there is no success hook to call
-                                            break
-
-                                        chunk = r2.bytes
-                                        r2 = None
-
-                                        # https://core.telegram.org/cdn#decrypting-files
-                                        decrypted_chunk = await asyncio.get_running_loop().run_in_executor(
-                                            self.crypto_executor,
-                                            aes.ctr256_decrypt,
-                                            chunk,
-                                            r.encryption_key,
-                                            bytearray(r.encryption_iv[:-4] + (at // 16).to_bytes(4, "big"))
-                                        )
-
-                                        hashes = await _hashes_covering(at, len(decrypted_chunk))
-
-                                        # https://core.telegram.org/cdn#verifying-files
-                                        def _check_all_hashes():
-                                            for h in hashes:
-                                                rel = h.offset - at
-                                                cdn_chunk = decrypted_chunk[rel: rel + h.limit]
-                                                CDNFileHashMismatch.check(
-                                                    h.hash == sha256(cdn_chunk).digest(),
-                                                    "h.hash == sha256(cdn_chunk).digest()"
-                                                )
-
-                                        try:
-                                            await asyncio.get_running_loop().run_in_executor(self.crypto_executor, _check_all_hashes)
-                                        except CDNFileHashMismatch:
-                                            # T8: one bad CDN chunk is re-fetched from the
-                                            # master DC once (cdn_supported=False) instead
-                                            # of failing a large file at 99% - tdlib
-                                            # restarts the part off-CDN the same way
-                                            log.warning(
-                                                '[%s] CDN chunk at %s failed its hash, re-fetching from the master DC',
-                                                self.name, at,
-                                            )
-                                            r3 = await session.invoke(
-                                                raw.functions.upload.GetFile(
-                                                    location=location,
-                                                    offset=at,
-                                                    limit=chunk_size,
-                                                    cdn_supported=False,
-                                                ),
-                                                timeout=Session.MEDIA_WAIT_TIMEOUT,
-                                                sleep_threshold=0,
-                                            )
-                                            decrypted_chunk = r3.bytes
-                                            r3 = None
-                                            self.transfer_metrics.add("retries")
-                                            # still bad after the master re-fetch -> fail
-                                            await asyncio.get_running_loop().run_in_executor(self.crypto_executor, _check_all_hashes)
-
-                                        self.transfer_metrics.add(
-                                            "download_bytes", len(decrypted_chunk)
-                                        )
-                                    except BaseException:
-                                        slots.release()
-                                        raise
-
-                                    if _write_mode:
-                                        await _offload_write(self.loop, self.executor, _write_fd, decrypted_chunk, at, record=_record, pending=_pending_writes)
-                                        slots.release()
-
-                                        if _written is not None:
-                                            _written[0] += len(decrypted_chunk)
-                                    else:
-                                        cdn_received[at] = decrypted_chunk
-
-                                    _cdn_done += 1
-                                    cdn_ready.set()
-
-                                    if len(chunk) < chunk_size:
-                                        return
-
-                            cdn_tasks = [
-                                asyncio.ensure_future(_cdn_worker(cdn_pool[i % len(cdn_pool)]))
-                                for i in range(min(dl_pool_size * dl_workers_per_session, cdn_chunks))
-                            ]
-
-                            for t in cdn_tasks:
-                                t.add_done_callback(lambda _: cdn_ready.set())
-
-                            _reported_count = -1
-
-                            try:
-                                while current < total:
-                                    if _write_mode:
-                                        if _cdn_done >= cdn_chunks:
-                                            await _report(offset_bytes + _cdn_done * chunk_size)
-                                            return
-                                        for t in cdn_tasks:
-                                            if t.done() and not t.cancelled():
-                                                exc = t.exception()
-                                                if exc is not None:
-                                                    raise exc
-                                        if all(t.done() for t in cdn_tasks):
-                                            return
-                                        try:
-                                            await asyncio.wait_for(cdn_ready.wait(), 0.5)
-                                        except asyncio.TimeoutError:
-                                            pass
-                                        cdn_ready.clear()
-
-                                        if _cdn_done != _reported_count:
-                                            _reported_count = _cdn_done
-                                            await _report(offset_bytes + _cdn_done * chunk_size)
-
-                                        yield b""
-                                    else:
-                                        while offset_bytes not in cdn_received:
-                                            for t in cdn_tasks:
-                                                if t.done() and not t.cancelled():
-                                                    exc = t.exception()
-                                                    if exc is not None:
-                                                        raise exc
-                                            if all(t.done() for t in cdn_tasks):
-                                                return
-                                            await cdn_ready.wait()
-                                            cdn_ready.clear()
-
-                                        chunk = cdn_received.pop(offset_bytes)
-                                        buffer_slots.release()
-                                        yield chunk
-                                        current += 1
-                                        offset_bytes += chunk_size
-
-                                        await _report(offset_bytes)
-
-                                        if len(chunk) < chunk_size or current >= total:
-                                            return
-                            finally:
-                                for t in cdn_tasks:
-                                    if not t.done():
-                                        t.cancel()
-                                if _pending_writes:
-                                    await asyncio.gather(*list(_pending_writes), return_exceptions=True)
-                            return
-
                         while True:
-                            if _resume is not None and offset_bytes in _resume:
-                                current += 1
-                                offset_bytes += chunk_size
-                                await _report(offset_bytes)
-
-                                if (file_size and offset_bytes >= file_size) or current >= total:
-                                    break
-
-                                continue
-
                             await _cdn_rate.acquire()
                             r2 = await cdn_session.invoke(
                                 raw.functions.upload.GetCdnFile(
@@ -3646,25 +2526,14 @@ class Client(Methods):
                             if len(chunk) < chunk_size or current >= total:
                                 break
                     finally:
-                        if cdn_tasks:
-                            await asyncio.gather(*cdn_tasks, return_exceptions=True)
-                            buffer_slots.release_all()
-                            disk_slots.release_all()
-                        else:
-                            for _t in list(_report_tasks):
-                                if not _t.done():
-                                    _t.cancel()
-                        # the CDN sessions stay in their per-DC pool for the next
-                        # transfer; the reaper closes the ones that go idle
+                        for _t in list(_report_tasks):
+                            if not _t.done():
+                                _t.cancel()
+                        await cdn_session.stop()
             except Exception:
                 raise
             finally:
-                if _paced_early and _active_key is not None:
-                    active = self._transfer_shared.get(_active_key, 1)
-                    self._transfer_shared[_active_key] = max(0, active - 1)
-
                 await pool_lease.aclose()
-                await cdn_lease.aclose()
 
     async def get_session(
         self,
@@ -3899,18 +2768,6 @@ class Client(Methods):
         """
         return self.wire_profile.summary() if self.wire_profile is not None else None
 
-    def _dc_file_slot(self, dc_id: int, file_size: int) -> asyncio.Semaphore:
-        """Per-DC semaphore capping how many files of one size class stream in
-        parallel from that DC (official clients: small/large queue limits)."""
-        kind = "large" if file_size > self.small_file_bytes else "small"
-        cap = self.dc_large_file_cap if kind == "large" else self.dc_small_file_cap
-        slot = self._dc_file_slots.get((dc_id, kind))
-
-        if slot is None:
-            slot = asyncio.Semaphore(cap)
-            self._dc_file_slots[(dc_id, kind)] = slot
-
-        return slot
 
     async def _make_media_session(
         self,
@@ -3955,9 +2812,7 @@ class Client(Methods):
             pool = []
 
             for session in self.media_session_pools.get(dc_id, []):
-                if not getattr(session, "auth_key_rejected", False) and (
-                    session.is_started.is_set() or session.is_restarting
-                ):
+                if not session.auth_key_rejected and (session.is_started.is_set() or session.is_restarting):
                     session.last_used = time.monotonic()
                     pool.append(session)
                 else:
@@ -3997,70 +2852,7 @@ class Client(Methods):
             self.media_session_pools[dc_id] = pool
             return list(pool)
 
-    @contextlib.asynccontextmanager
-    async def _cdn_pool(self, dc_id: int, n: int):
-        self._cdn_pool_demand[dc_id] = self._cdn_pool_demand.get(dc_id, 0) + n
-        task = asyncio.ensure_future(
-            self._get_cdn_session_pool(
-                dc_id, min(self._cdn_pool_demand[dc_id], self.MEDIA_POOL_CAP)
-            )
-        )
-        task.add_done_callback(lambda t: t.cancelled() or t.exception())
 
-        try:
-            yield task
-        finally:
-            remaining = self._cdn_pool_demand.get(dc_id, n) - n
-
-            if remaining > 0:
-                self._cdn_pool_demand[dc_id] = remaining
-            else:
-                self._cdn_pool_demand.pop(dc_id, None)
-
-    async def _get_cdn_session_pool(self, dc_id: int, n: int) -> list:
-        lock = self._cdn_sessions_locks.setdefault(dc_id, asyncio.Lock())
-        async with lock:
-            pool = []
-
-            for session in self.cdn_session_pools.get(dc_id, []):
-                if session.is_started.is_set() or session.is_restarting:
-                    session.last_used = time.monotonic()
-                    pool.append(session)
-                else:
-                    # dropping it here puts it out of the reaper's reach, and its
-                    # socket, ping task and receive task outlive the client
-                    utils.run_in_background(session.stop())
-
-            needed = n - len(pool)
-            if needed > 0:
-                while needed > 0:
-                    chunk = min(needed, 3)
-                    async with self._session_creation_gate:
-                        results = await asyncio.gather(*(
-                            self.get_session(dc_id, is_media=True, is_cdn=True, temporary=True)
-                            for _ in range(chunk)
-                        ), return_exceptions=True)
-
-                    failed = [r for r in results if isinstance(r, BaseException)]
-
-                    for r in results:
-                        if not isinstance(r, BaseException) and all(r is not x for x in pool):
-                            pool.append(r)
-
-                    if failed:
-                        if not pool:
-                            raise failed[0]
-
-                        log.warning(
-                            "CDN pool for DC %s is short by %d session(s): %s",
-                            dc_id, needed - (chunk - len(failed)),
-                            str(failed[0]) or type(failed[0]).__name__,
-                        )
-                        break
-
-                    needed -= chunk
-            self.cdn_session_pools[dc_id] = pool
-            return list(pool)
 
     async def get_dc_option(
         self,

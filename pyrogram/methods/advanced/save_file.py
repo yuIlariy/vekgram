@@ -33,56 +33,18 @@ from pyrogram import StopTransmission
 from pyrogram import raw
 from pyrogram import utils
 from pyrogram.errors import RPCError, Flood
-from pyrogram.methods.rate_limiter import AdaptiveBucket, FloodWaitGate, pool_size_jitter, tail_timeout_s, think_time, workload_pause
+from pyrogram.methods.rate_limiter import AdaptiveBucket
 from pyrogram.session import Session
-from pyrogram.session.session import flood_wait_jitter
 
 log = logging.getLogger(__name__)
 
-PART_SIZE = 512 * 1024  # server-side per-part content limit is 512 KiB for BOTH saveFilePart and saveBigFilePart (FILE_PART_TOO_BIG above it)
+PART_SIZE = 512 * 1024
 POOL_SIZE = 20
 MAX_RETRIES = 16
-# how long an upload may sit with a full queue and no part completing before it
-# is declared stalled (flood or network throttling); flood waits themselves are
-# handled separately and never count towards this. wzgram waits 900s.
-STALL_TIMEOUT = int(os.environ.get("VEKGRAM_UPLOAD_STALL_TIMEOUT", 900))
+STALL_TIMEOUT = 900
 READ_BUFFER = 4 * 1024 * 1024
 MAX_BATCH = 4 * 1024 * 1024
-PACER_BURST = 16  # wzgram's value: lets small uploads parallelize in one RTT window
-# wzgram's value: 2 upload workers per pooled session (bot 8x2=16 in flight),
-# not the per-connection in-flight cap - more workers only herd-flood the
-# server and the pacer has to cut the rate back down
-UPLOAD_WORKERS_PER_SESSION = max(
-    1,
-    min(
-        int(os.environ.get("VEKGRAM_UPLOAD_WORKERS_PER_SESSION", 2)),
-        Session.MAX_INFLIGHT_MEDIA,
-    ),
-)
-
-
-def _upload_tier_params(is_bot: bool, is_premium: bool) -> tuple:
-    """Per-account upload tier: (SaveFilePart rate/s, session pool size).
-
-    Each part is 512 KiB, so the rate in parts/s is twice the ceiling in MiB/s.
-    These are the tuned tiers: the base rate starts small (32 parts/s for
-    bots) and the pacer climbs to its high ceiling and holds at the server's
-    limit; on FLOOD_WAIT the rate is cut x0.85 at most once per second.
-    """
-    if is_bot:
-        return (
-            int(os.environ.get("VEKGRAM_UPLOAD_RATE_BOT", 32)),
-            min(int(os.environ.get("VEKGRAM_UPLOAD_POOL_BOT", 8)), POOL_SIZE),
-        )
-    if is_premium:
-        return (
-            int(os.environ.get("VEKGRAM_UPLOAD_RATE_PREMIUM", 300)),
-            min(int(os.environ.get("VEKGRAM_UPLOAD_POOL_PREMIUM", 14)), POOL_SIZE),
-        )
-    return (
-        int(os.environ.get("VEKGRAM_UPLOAD_RATE_USER", 32)),
-        min(int(os.environ.get("VEKGRAM_UPLOAD_POOL_USER", 12)), POOL_SIZE),
-    )
+PACER_BURST = 16
 
 
 async def _stop_workers(queue: asyncio.Queue, workers: list) -> list:
@@ -123,7 +85,6 @@ class SaveFile:
         file_part: int = 0,
         progress: Optional[Callable] = None,
         progress_args: tuple = (),
-        priority: int = 0,
     ):
         """Upload a file onto Telegram servers, without sending the message to anyone.
 
@@ -147,10 +108,6 @@ class SaveFile:
             progress_args (``tuple``, *optional*):
                 Extra arguments for the progress callback.
 
-            priority (``int``, *optional*):
-                Upload queue priority. Higher values are admitted before queued
-                lower-priority uploads when the shared upload budget is full.
-
         Returns:
             ``InputFile | InputFileBig``: On success.
 
@@ -159,19 +116,11 @@ class SaveFile:
         """
         from pyrogram.client import ReadAhead
 
-        # human-like workload jitter before queueing: think-time plus a rare
-        # heavy pause - only ever adds delay
-        await asyncio.sleep(think_time() + workload_pause())
-
-        queue_started = time.monotonic()
-        async with self.save_file_semaphore.acquire(priority):
-            self.transfer_metrics.add(
-                "upload_queue_wait_seconds", time.monotonic() - queue_started
-            )
+        async with self.save_file_semaphore:
             if path is None:
                 return None
 
-            async def worker(session, idx=0):
+            async def worker(session):
                 while True:
                     data = await queue.get()
 
@@ -179,33 +128,18 @@ class SaveFile:
                         return
 
                     try:
-                        await _send_part(session, data, pool, idx)
+                        await _send_part(session, data)
                         _acked[0] += 1
-                        self.transfer_metrics.add("upload_bytes", len(data.bytes))
                         _pacer.on_success()
                     finally:
                         data = None
                         budget.release()
 
-            # fresh per upload: one file's flood episode must not affect
-            # another file's logging or pacing state
-            _flood_gate = FloodWaitGate()
-
-            async def _send_part(session, data, pool=None, idx=0):
-                # T6: the last parts of the file get a short deadline, and on a
-                # timeout they are re-sent on another pooled session - a part is
-                # idempotent per (file_id, file_part), the server dedupes, so a
-                # duplicate never corrupts the upload; an unacked last part is
-                # what makes an upload sit at 100%
-                tail = getattr(data, "file_part", 0) >= file_total_parts - 2
-                timeout = tail_timeout_s() if tail else Session.MEDIA_WAIT_TIMEOUT
-
+            async def _send_part(session, data):
                 for attempt in range(MAX_RETRIES):
                     try:
-                        # tail parts get one attempt at their short deadline;
-                        # this loop (with session rotation below) drives retries
                         if not await session.invoke(
-                            data, timeout=timeout, retries=1 if tail else MAX_RETRIES, sleep_threshold=0
+                            data, timeout=Session.MEDIA_WAIT_TIMEOUT, sleep_threshold=0
                         ):
                             raise OSError("part not accepted by the server")
                         break
@@ -227,41 +161,14 @@ class SaveFile:
                         delay = min(2 ** attempt, 30)
                         err_str = str(e)
                         if isinstance(e, Flood):
-                            # wzgram: cap the sleep at 300s and sleep exactly the
-                            # server-asked amount - the pacer's on_flood cut plus
-                            # the per-part pacer re-acquire already pace the
-                            # re-fire. The gate's arm() only keeps the log to one
-                            # warning per flood episode.
                             if isinstance(e.value, int):
                                 delay = min(e.value, 300)
-                            self.transfer_metrics.add("flood_waits")
-                            self.transfer_metrics.add("flood_wait_seconds", delay)
-                            self.transfer_metrics.add("retries")
                             _pacer.on_flood()
-                            warn = await _flood_gate.arm(delay)
-                            (log.warning if warn else log.debug)(
-                                "Retrying upload part (attempt %d/%d): %s",
-                                attempt + 1, MAX_RETRIES, err_str[:120],
-                            )
-                            await asyncio.sleep(delay + flood_wait_jitter(delay))
-                        else:
-                            self.transfer_metrics.add("retries")
-
-                            # T6: a timed-out tail part is re-sent on another pooled
-                            # session (the part is idempotent server-side)
-                            if (
-                                tail
-                                and isinstance(e, (OSError, TimeoutError, asyncio.TimeoutError))
-                                and pool is not None
-                                and len(pool) > 1
-                            ):
-                                session = pool[(idx + attempt + 1) % len(pool)]
-
-                            log.warning(
-                                "Retrying upload part (attempt %d/%d): %s",
-                                attempt + 1, MAX_RETRIES, err_str[:120],
-                            )
-                            await asyncio.sleep(delay + flood_wait_jitter(delay))
+                        log.warning(
+                            "Retrying upload part (attempt %d/%d): %s",
+                            attempt + 1, MAX_RETRIES, err_str[:120],
+                        )
+                        await asyncio.sleep(delay)
 
             async def read_batch():
                 batch_size = min(PART_SIZE * n_workers, MAX_BATCH)
@@ -302,88 +209,56 @@ class SaveFile:
 
             file_total_parts = int(math.ceil(file_size / part_size))
             is_big = file_size > 10 * 1024 * 1024
-            remaining_parts = file_total_parts - file_part
-            pool_cap = max(1, math.ceil(remaining_parts / UPLOAD_WORKERS_PER_SESSION))
-            rate_limit, tier_pool = _upload_tier_params(is_bot, is_premium)
-            # vary the per-file pool by ±1: exact pool sizes are a fingerprint
-            pool_size = pool_size_jitter(min(tier_pool, pool_cap))
+            pool_cap = max(1, math.ceil((file_total_parts - file_part) / 2))
+            if is_bot:
+                rate_limit = int(os.environ.get("VEKGRAM_UPLOAD_RATE_BOT", 32))
+                pool_size = min(int(os.environ.get("VEKGRAM_UPLOAD_POOL_BOT", 8)), POOL_SIZE, pool_cap)
+            elif is_premium:
+                rate_limit = int(os.environ.get("VEKGRAM_UPLOAD_RATE_PREMIUM", 300))
+                pool_size = min(int(os.environ.get("VEKGRAM_UPLOAD_POOL_PREMIUM", 14)), POOL_SIZE, pool_cap)
+            else:
+                rate_limit = int(os.environ.get("VEKGRAM_UPLOAD_RATE_USER", 32))
+                pool_size = min(int(os.environ.get("VEKGRAM_UPLOAD_POOL_USER", 12)), POOL_SIZE, pool_cap)
 
             is_missing_part = file_id is not None
             file_id = file_id or self.rnd_id()
             md5_sum = md5() if not is_big and not is_missing_part else None
 
             dc_id = await self.storage.dc_id()
-            # cap how many files of this size class upload at once (uploads all
-            # go to the home DC, so this is effectively per-client too)
-            dc_slot = self._dc_file_slot(dc_id, file_size)
-            await dc_slot.acquire()
-
-            _wp = getattr(self, "wire_profile", None)
-            _kind = "large" if file_size > self.small_file_bytes else "small"
-
-            if _wp is not None:
-                _wp.record_dc_file(dc_id, _kind, +1)
             pool_lease = contextlib.AsyncExitStack()
 
             try:
                 pool_task = await pool_lease.enter_async_context(
                     self._media_pool(dc_id, pool_size)
                 )
-                pool = list(await pool_task)
-
-                # aux sources: other accounts' sessions shard this file's parts
-                for other in getattr(self, "aux_sources", None) or []:
-                    try:
-                        extra = await other._get_media_session_pool(dc_id, pool_size)
-                    except Exception:
-                        continue
-
-                    for extra_session in extra or []:
-                        if all(extra_session is not x for x in pool):
-                            pool.append(extra_session)
+                pool = await pool_task
 
                 if not pool:
                     raise OSError(f"No media session available for DC {dc_id}")
 
                 _acked = [0]
 
-                n_workers = min(
-                    len(pool) * UPLOAD_WORKERS_PER_SESSION,
-                    max(1, remaining_parts),
-                )
+                n_workers = len(pool) * 2
                 queue = asyncio.Queue(n_workers)
                 budget = ReadAhead(
                     self.read_ahead_slots,
-                    own=ReadAhead.OWN_SLOTS if (is_bot or not is_premium) else 0,
+                    own=ReadAhead.OWN_SLOTS if is_bot or not is_premium else 0
                 )
                 workers = [
-                    asyncio.create_task(worker(pool[i % len(pool)], i))
+                    asyncio.create_task(worker(pool[i % len(pool)]))
                     for i in range(n_workers)
                 ]
             except BaseException:
-                dc_slot.release()
-
-                if _wp is not None:
-                    _wp.record_dc_file(dc_id, _kind, -1)
-
                 await pool_lease.aclose()
                 raise
 
             next_batch_task = None
-            # one pacer per client for paced accounts: parallel uploads share
-            # the quota instead of multiplying it into a flood herd. Uploads go
-            # to a single DC, so there is no cross-DC coupling here. Premium
-            # users keep their own unpaced path below.
             _pacer = self._transfer_shared.setdefault(
                 "upload_pacer",
                 AdaptiveBucket(
                     rate=rate_limit, ceiling=max(rate_limit, 300), burst=PACER_BURST, step=1.0
                 )
-            ) if (is_bot or not is_premium) else AdaptiveBucket(
-                rate=rate_limit, ceiling=max(rate_limit, 300), burst=PACER_BURST, step=1.0
             )
-            # bots and plain users are paced; premium users have the bandwidth
-            # and are left unpaced - wzgram's exact rule
             _paced = is_bot or not is_premium
             _stalled_since = 0.0
             _last_reported = -1
@@ -454,13 +329,6 @@ class SaveFile:
 
                         await budget.acquire()
 
-                        # T6: near the end of the file the stall ceiling shrinks to a
-                        # few tail deadlines - "finishing" must not park for minutes
-                        stall_limit = STALL_TIMEOUT
-
-                        if file_part >= file_total_parts - 2 * n_workers:
-                            stall_limit = min(STALL_TIMEOUT, max(30.0, tail_timeout_s() * 3))
-
                         while True:
                             try:
                                 await asyncio.wait_for(queue.put(rpc), timeout=30)
@@ -474,12 +342,12 @@ class SaveFile:
                                     log.warning(
                                         "Upload queue full: workers throttled (flood/connection churn), "
                                         "waiting up to %ss",
-                                        stall_limit,
+                                        STALL_TIMEOUT,
                                     )
-                                elif _now - _stalled_since > stall_limit:
+                                elif _now - _stalled_since > STALL_TIMEOUT:
                                     raise TimeoutError(
                                         "Upload stalled: no part completed for "
-                                        f"{stall_limit}s while workers are alive "
+                                        f"{STALL_TIMEOUT}s while workers are alive "
                                         "(flood or network throttling)"
                                     )
                                 await asyncio.sleep(1)
@@ -508,7 +376,6 @@ class SaveFile:
             except StopTransmission:
                 raise
             except Exception as e:
-                self.transfer_metrics.add("errors")
                 log.exception(e)
                 raise
             else:
@@ -542,10 +409,6 @@ class SaveFile:
                 await _stop_workers(queue, workers)
                 budget.release_all()
                 await pool_lease.aclose()
-                dc_slot.release()
-
-                if _wp is not None:
-                    _wp.record_dc_file(dc_id, _kind, -1)
 
                 if isinstance(path, (str, os.PathLike)):
                     fp.close()

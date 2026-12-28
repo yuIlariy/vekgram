@@ -51,10 +51,9 @@ transports and do not exist here.
 Rust crypto
 -----------
 
-AES-IGE and AES-CTR run in a Rust extension picked by install extra: `WarpCrypto
-<https://github.com/rjriajul/WarpCrypto>`_ with ``vekgram[fast]``, or SwiftCrypto with
-``vekgram[swift]``. One of the two is required — there is no pure-Python fallback to fall
-back to.
+AES-IGE and AES-CTR run in `WarpCrypto <https://github.com/rjriajul/WarpCrypto>`_
+(``warpcrypto``), a Rust extension that is a core dependency of vekgram and always
+installed — there is no pure-Python fallback to fall back to.
 
 Small payloads are encrypted **on the event loop**, not in the crypto thread pool. A 64-byte
 control packet costs 1.3 µs to pack and a thread hand-off costs about 110 µs — 85 times the
@@ -89,15 +88,12 @@ unavailable. Configure concurrency environment variables before creating the
 first client on the loop; that first client establishes the shared slot limits.
 
 ``VEKGRAM_MAX_READ_AHEAD`` (64) is the single ceiling on how much memory streaming may hold,
-whatever the client count. Disk downloads draw on their own separate budget of the same size,
-``VEKGRAM_MAX_DISK_WRITE_CHUNKS`` (64): a chunk written to disk
-stays resident until its offloaded ``pwrite`` completes, and disk writes run on the shared IO
-executor instead of the event-loop thread, so the loop never blocks on a slow disk. The handler
-thread pool is shared the same way, through ``VEKGRAM_HANDLER_WORKERS``.
+whatever the client count. Disk-bound downloads write each chunk with a positional ``pwrite``
+(``write_at``) instead of buffering it, so they do not draw the read-ahead budget at all. The
+handler thread pool is shared the same way, through ``VEKGRAM_HANDLER_WORKERS``.
 
 Measured with fifteen clients each streaming 60 MiB: 419.5 MiB above baseline before,
-62.9 MiB after. Thirty parallel downloads to disk peak within the 64-chunk disk-write
-budget plus in-flight slack.
+62.9 MiB after.
 
 On a small host, tune ``VEKGRAM_MAX_READ_AHEAD`` down rather than the per-connection caps.
 
@@ -127,20 +123,13 @@ rather than assume the default protects the link globally.
 handled, per client. Decrypting never stops, so when handlers fall behind, the batches above
 the cap are dropped with one warning per overload instead of piling up as tasks in memory.
 
-Transfer concurrency, priority and flood gates
-----------------------------------------------
+Transfer concurrency and flood handling
+---------------------------------------
 
-Downloads and uploads each get their own process-wide concurrency budget,
-``VEKGRAM_MAX_CONCURRENT_DOWNLOADS`` / ``VEKGRAM_MAX_CONCURRENT_UPLOADS`` (both default to
-``VEKGRAM_MAX_CONCURRENT_TRANSMISSIONS``, 16), so a burst of uploads can no longer starve
-downloads of slots and vice versa. Creating more clients on the same loop does not multiply
-these slot limits.
-
-Both budgets are *priority* semaphores. ``download_media`` gives files up to 8 MiB priority 1
-and everything bigger priority 0 (pass ``priority=`` to override), so a quick rename of a
-small file jumps ahead of a big background transfer instead of queueing behind it.
-``save_file`` and ``send_document`` accept ``priority=`` for uploads. Priority applies to
-queued transfers; it does not interrupt work already in progress.
+The download/upload engine is **exactly wzgram's**: downloads and uploads each get a plain
+per-client semaphore of ``MAX_CONCURRENT_TRANSMISSIONS`` (16), so a burst of uploads can
+starve downloads of slots only up to that shared cap and vice versa — the same budget shape
+wzgram ships.
 
 Upload parts are always 512 KiB — the server answers anything bigger with ``FILE_PART_TOO_BIG``
 for ``SaveFilePart`` *and* ``SaveBigFilePart`` alike (the 1 MiB figure in the Telegram docs is the
@@ -148,34 +137,19 @@ for ``SaveFilePart`` *and* ``SaveBigFilePart`` alike (the 1 MiB figure in the Te
 to ``SaveBigFilePart`` as the server requires, just with 512 KiB parts.
 
 A ``FLOOD_WAIT`` on a transfer makes each flooded worker sleep **exactly the server-asked
-amount** (capped at 300 s for uploads, refused above 30 s per attempt for downloads) — no
-extra delay on top. The pacer's ``on_flood`` cut plus the per-worker pacer re-acquire already pace
-the re-fire, so a shared deadline with jitter would only add delay on top of the full wait; the
-account-wide gate is kept only to log **one** warning per flood episode instead of one per
-worker. Transfer retries honor the server's full wait value and stop after a bounded number of
-attempts. The session has its own gate for ordinary RPC calls and connection resets, and
-transient 5xx (500/502/503/504…) retries are coordinated across an account's sessions; only
-non-5xx RPC errors surface immediately. **Download pacers are built fresh per file** — never
-shared across files or DCs, so one DC's floods cannot drag the rate under another DC's
-in-flight workers (a shared pacer is exactly what made files on some DCs crawl while others
-ran full speed). The upload pacer stays shared per account. Both are adaptive with gentle
-convergence: on a ``FLOOD_WAIT`` the rate is
-cut ×``VEKGRAM_FLOOD_BACKOFF`` (default 0.85) **at most once per second**, so a herd of floods
-inside one second applies a single gentle cut and the rate settles just under the server's
-limit instead of collapsing — a hard cut would park every flooded worker for the whole wait and
-cost repeated full-length flood waits. On clean seconds the download rate ramps back up slowly
-(+0.5/s after 2 s without floods) toward its high ceiling; the CDN path stays flat at the tier's
-base rate (a plain token bucket per file, no climb-into-flood). The **upload pacer is also
-fresh per file**, ramping +1/s toward max(rate, 300).
+amount** (refused above 30 s per attempt for downloads, capped at 300 s for uploads) — the
+wzgram behavior, no extra delay on top. Transfer retries honor the server's full wait value and
+stop after a bounded number of attempts. The session has its own jittered flood gate for ordinary
+RPC calls and connection resets, and transient 5xx (500/502/503/504…) retries are coordinated
+across an account's sessions on one DC; only non-5xx RPC errors surface immediately.
 
 Download tiers (``VEKGRAM_DL_POOL_*``, ``VEKGRAM_DL_WORKERS_*``, ``VEKGRAM_DL_RATE_*``,
 ``VEKGRAM_DL_BURST_*``) are the tuned defaults: 5 sessions / 3 workers per session /
 **16 rps** / burst 8 for bots, 6 / 4 / 150 / 35 for premium users and 5 / 3 / **8 rps** / 8 for
 plain users. Worker counts are capped at ``VEKGRAM_MAX_INFLIGHT_MEDIA`` (6) no matter the
 override. Upload tiers (``VEKGRAM_UPLOAD_RATE_*``, ``VEKGRAM_UPLOAD_POOL_*``) default
-to **32 rps** / 8 sessions for bots, 300 / 14 for premium and 32 / 12 for users, with the
-upload pacer burst at 16 and 2 workers per pooled session (``VEKGRAM_UPLOAD_WORKERS_PER_SESSION``,
-default). Since a download chunk is 1 MiB and an upload part is 512 KiB, the
+to **32 rps** / 8 sessions for bots, 300 / 14 for premium and 32 / 12 for users.
+Since a download chunk is 1 MiB and an upload part is 512 KiB, the
 bot defaults *start* a single transfer at ~16 MiB/s down and ~16 MiB/s up. Only bots and
 plain users are paced — premium users run unpaced.
 
@@ -201,11 +175,6 @@ Run the reproducible synthetic sweep with
 ``uv run python -m tests.benchmarks.bench_transfer_workers``. It reports MiB/s, peak in-flight
 requests, acknowledged parts, and timeouts for both directions; it does not contact Telegram.
 
-Each client also exposes cumulative counters through ``app.transfer_metrics.snapshot()``:
-download/upload bytes, time spent waiting for transfer slots, flood-wait count and seconds,
-retries, and failed transfers. Aggregate snapshots across clients when measuring a multi-client
-process. Progress callbacks remain the way to measure an individual file's live progress.
-
 Media and CDN pool sessions ping every ``VEKGRAM_MEDIA_PING_INTERVAL`` (30) seconds instead
 of the main session's ``VEKGRAM_PING_INTERVAL`` (60): a dozen pooled file connections do not
 need a per-minute keepalive each, and the main session pings at the official clients' idle
@@ -214,16 +183,10 @@ disconnect timer on a new ``ping_delay_disconnect``, not on ordinary traffic
 (core.telegram.org/mtproto/service_messages), so the cadence always stays below the
 ``disconnect_delay`` the client announces — ``max(25 s, 1.25 × interval)``, i.e. 75 s for the
 default 60 s ping (the official doc's own example), and keepalives never wait in a message
-container batch. CDN sessions are pooled per datacenter and reused across downloads
-(each one costs a full auth-key handshake), and idle ones are reaped after
+container batch. The session handshake before ``is_started`` also bypasses batching, so session
+loading pays no batch-flush delay. Idle pooled media sessions are reaped after
 ``VEKGRAM_MEDIA_SESSION_IDLE_TIMEOUT``. Dropped updates are counted on
 ``dispatcher.dropped_updates``; the handler queue size is ``VEKGRAM_UPDATE_QUEUE`` (1024).
-
-Downloads to disk are resumable: a failed or stopped transfer keeps its ``.temp`` file and a
-``.temp.parts`` sidecar of completed chunks, and the next attempt for the same file skips
-those chunks instead of restarting from zero. Progress callbacks fire per chunk for files up
-to ~100 chunks and at about 100 steps beyond that. An upload whose queue stays full with no
-part completing for ``VEKGRAM_UPLOAD_STALL_TIMEOUT`` (900) seconds is declared stalled.
 
 Under a flood or an overloaded handler queue the *gates* stagger the retries and the logs stay
 readable: each flood gate (session, direct transfer, upload, CDN) and each update-queue overload
@@ -267,19 +230,13 @@ Environment knobs
       - update batches waiting for handlers
     * - ``VEKGRAM_MAX_CONCURRENT_TRANSMISSIONS``
       - 16
-      - default cap for downloads and uploads each
-    * - ``VEKGRAM_MAX_CONCURRENT_DOWNLOADS``
-      - 16
-      - concurrent downloads (priority queue)
-    * - ``VEKGRAM_MAX_CONCURRENT_UPLOADS``
-      - 16
-      - concurrent uploads (priority queue)
-    * - ``VEKGRAM_DL_WORKERS_BOT`` / ``..._PREMIUM`` / ``..._USER``
-      - 3 / 4 / 3
-      - download workers per media session, tuned default (capped by the in-flight limit)
-    * - ``VEKGRAM_UPLOAD_WORKERS_PER_SESSION``
-      - 2
-      - upload workers per media session, tuned default (capped by the in-flight limit)
+      - cap for concurrent downloads and for uploads each (plain per-client semaphores, wzgram parity)
+    * - ``VEKGRAM_DL_POOL_*`` / ``VEKGRAM_DL_WORKERS_*`` / ``VEKGRAM_DL_RATE_*`` / ``VEKGRAM_DL_BURST_*``
+      - 5/3/16/8 (bot), 6/4/150/35 (premium), 5/3/8/8 (user)
+      - download pool sessions, workers per session, pacer rate and burst (``*_BOT`` / ``*_PREMIUM`` / ``*_USER``)
+    * - ``VEKGRAM_UPLOAD_RATE_*`` / ``VEKGRAM_UPLOAD_POOL_*``
+      - 32/8 (bot), 300/14 (premium), 32/12 (user)
+      - upload pacer rate (parts/s) and media session pool size (``*_BOT`` / ``*_PREMIUM`` / ``*_USER``)
     * - ``VEKGRAM_UPDATE_QUEUE``
       - 1024
       - updates queued for handlers; drops counted in ``dropped_updates``
@@ -301,9 +258,6 @@ Environment knobs
     * - ``VEKGRAM_MEDIA_SESSION_IDLE_TIMEOUT``
       - 300
       - seconds before a pooled media/CDN session is reaped
-    * - ``VEKGRAM_UPLOAD_STALL_TIMEOUT``
-      - 900
-      - seconds a full upload queue may sit idle before the upload is declared stalled
     * - ``VEKGRAM_TCP_TIMEOUT``
       - 10
       - seconds on a socket read
@@ -337,42 +291,9 @@ Environment knobs
     * - ``VEKGRAM_BATCH_FLUSH_MIN_MS`` / ``VEKGRAM_BATCH_FLUSH_MAX_MS``
       - 5 / 30
       - random delay window before a batch is flushed
-    * - ``VEKGRAM_DC_SMALL_FILES`` / ``VEKGRAM_DC_LARGE_FILES``
-      - 4 / 2
-      - per-DC parallel file cap by size class (split at ``VEKGRAM_SMALL_FILE_BYTES``, 20 MiB)
-    * - ``VEKGRAM_THINK_TIME``
-      - 1
-      - random 0.2–1.0 s "think time" before every transfer starts
-    * - ``VEKGRAM_WORKLOAD_JITTER``
-      - 1
-      - rare heavy-tailed pause (3 % chance, exponential mean 3 s, capped 30 s) before transfers
-    * - ``VEKGRAM_POOL_JITTER``
-      - 1
-      - per-file transfer pool size varies by ±1
     * - ``VEKGRAM_WIRE_PROFILE``
       - 0
       - record the wire-shape profile for ``wire_profile_summary()``
-    * - ``VEKGRAM_PART_SPECULATE`` / ``VEKGRAM_PART_SLOW_S``
-      - 1 / 10
-      - a file part that stays unanswered this long is re-issued on another pooled session (first answer wins) - a stalled tail chunk cannot block the finish
-    * - ``VEKGRAM_TAIL_FIRST``
-      - 1
-      - for files about one window big, request the last chunks first (no head-of-line blocking at the tail)
-    * - ``VEKGRAM_DL_FAIR_SHARE``
-      - 1
-      - cap each parallel file on a DC at window÷active-files workers (min 2), so one big file cannot starve the others
-    * - ``VEKGRAM_DL_ADAPTIVE_WINDOW`` / ``VEKGRAM_DL_WINDOW_MAX``
-      - 1 / 24
-      - per-DC in-flight window that grows +1/s on success and halves on flood/timeout (tdesktop download_manager_mtproto style)
-    * - ``VEKGRAM_TAIL_TIMEOUT``
-      - 10
-      - per-part deadline for the last two chunks of a known-size file (and the last upload parts, re-sent on another session; parts are idempotent server-side)
-    * - ``VEKGRAM_STALL_S``
-      - 15
-      - whole-transfer watchdog: fail only when no chunk completed for this long (0 disables)
-    * - ``VEKGRAM_MEDIA_WARM_GRACE``
-      - 60
-      - sessions that just finished a transfer are never reaped before this many seconds, even if the idle timeout is lower
 
 Setting ``VEKGRAM_SOCKET_BUFFER`` at all disables kernel autotuning, which costs fixed memory
 per session and caps throughput on high-latency links. That is why the default is 0.
@@ -391,16 +312,14 @@ Staying under the radar
 -----------------------
 
 Rate limiting is one half of the job; the other half is not *looking* rate-limited.
-Every paced wait in vekgram carries a small random tail instead of firing at exact
+ vekgram adds a small random tail to session-level waits instead of firing at exact
 intervals — a bot that ticks like a metronome is easy to fingerprint, a human client
 isn't:
 
-- pacer and rate-limiter waits (`TokenBucket.acquire`) get **+0–15 %** jitter — only
-  ever *added*, so the configured rate ceiling is never exceeded and floods are never
-  made worse;
-- ``FLOOD_WAIT`` sleeps on transfers and uploads are the **server-asked amount plus a
-  random tail** (never shorter — a retry never fires early), which also spreads a herd
-  of flooded workers over a short window instead of re-firing in lockstep;
+- ``FLOOD_WAIT`` sleeps on ordinary RPC calls get a **+0–1 s random tail** (never
+  shorter — a retry never fires early), which also spreads a herd of flooded waiters
+  over a short window instead of re-firing in lockstep. Transfer-part floods sleep
+  exactly the server-asked amount (wzgram parity);
 - session keepalive pings drift **±20 %** around their interval, and the updates
   watchdog interval drifts **±10 %** — neither ticks at exact marks.
 
@@ -430,32 +349,21 @@ the wire, matching the shape of a human-driven official client:
   re-firing and stacking waits.
 - **Coalesced identical queries**: the same small in-flight RPC on one session is answered once
   and shared (upload parts and large bodies are never coalesced).
-- **Per-DC file fan-out caps** (``VEKGRAM_DC_SMALL_FILES=4``, ``VEKGRAM_DC_LARGE_FILES=2``,
-  split at ``VEKGRAM_SMALL_FILE_BYTES=20`` MiB): one DC streams at most 4 small or 2 large
-  files at once, like a human's client — not an unbounded herd.
-- **Think-time before every transfer** (``VEKGRAM_THINK_TIME=1``: 0.2–1.0 s), a rare
-  heavy-tailed pause (``VEKGRAM_WORKLOAD_JITTER=1``: 3 % chance, mean 3 s, capped 30 s), and
-  per-file pool sizes that vary by ±1 (``VEKGRAM_POOL_JITTER=1``).
 - **Batched control messages** (``VEKGRAM_MSG_BATCH=1``): small non-media RPCs within a random
-  5–30 ms window ride in one ``msg_container``, as real clients do; media/CDN sessions and
-  large payloads always bypass the batch so ordering is preserved.
-- **Aux accounts shard big files**: ``Client(..., aux_sources=[aux, ...])`` lets a heavy
-  download/upload also draw on extra accounts' media-session pools, while each account keeps
-  its own paced, human-like rate.
+  5–30 ms window ride in one ``msg_container``, as real clients do; media/CDN sessions,
+  keepalives, the session handshake and large payloads always bypass the batch so ordering
+  and liveness are preserved.
 
 Set ``VEKGRAM_WIRE_PROFILE=1`` to record the resulting shape and audit it against a human
-client's — ``app.wire_profile_summary()`` returns packet-size buckets, inter-packet gap
-buckets, keepalive intervals and per-DC file fan-out (current/peak):
+client's — ``app.wire_profile_summary()`` returns outbound packet-size buckets, inter-packet
+gap buckets and keepalive counts/intervals:
 
 .. code-block:: python
 
     from vekgram import Client
 
-    aux = Client("aux_account", api_id=API_ID, api_hash=API_HASH)
-    app = Client("renamer_bot", api_id=API_ID, api_hash=API_HASH, aux_sources=[aux])
-
+    app = Client("renamer_bot", api_id=API_ID, api_hash=API_HASH)
     await app.start()
-    await aux.start()
     # ... run the renamer workload ...
     print(app.wire_profile_summary())   # None unless VEKGRAM_WIRE_PROFILE=1
 
@@ -485,11 +393,10 @@ auth key, so the client recovers on its own instead of looping until restart.
 Parallel transfers and busy datacentres
 ---------------------------------------
 
-For bots and non-premium accounts, all downloads on the **same DC share one pacer**
-(per client, per DC) and one shared in-flight semaphore, so N parallel transfers ask
-for the DC's quota once instead of N times and herd into FLOOD_WAITs. Different DCs
-keep separate pacers — a flood on one DC never drags another DC's rate down. Premium
-users stay unpaced, and the CDN path stays a fresh flat bucket per file.
+For bots and non-premium accounts, all paced downloads of **one client share one pacer**
+and one shared in-flight semaphore** (per client), so N parallel transfers ask
+for the quota once instead of N times and herd into FLOOD_WAITs. Premium
+users stay unpaced, and the CDN path stays a fresh flat token bucket per file.
 
 Each paced transfer also owns two read-ahead slots outside the shared 64-chunk budget
 and holds at most a quarter of it, so one paused stream cannot starve the others. A new
@@ -501,34 +408,20 @@ A chunk that answers **500/503** is retried by its worker with exponential backo
 the download slows down and keeps going instead of one bad chunk ending the file.
 Flood and connection-drop retries rotate to another session of the pool.
 
-Finishing smoothly
-------------------
+Retries and migrations
+----------------------
 
-The tail of a big file is where transfers usually get stuck: one stalled last chunk
-used to park the whole file for a full media timeout (the classic "stuck at 99 %").
-vekgram treats the tail as special, the way the official clients do:
+The transfer engine is exactly wzgram's, including its retry model:
 
-- a part that stays unanswered past ``VEKGRAM_PART_SLOW_S`` (10 s) is **re-issued on
-  another pooled session** and the first answer wins (teleproto's per-part
-  ``requestDeadlineMs`` re-queue, gotd #2051, TDLib's part restart);
-- the last chunks of a known-size file get a **short deadline**
-  (``VEKGRAM_TAIL_TIMEOUT``, 10 s instead of 60 s), and the last *upload* parts are
-  re-sent on another session on timeout — parts are idempotent per
-  (file_id, file_part), the server dedupes them;
-- for files about one window big, the **last chunks are requested first**, so the
-  finish never queues behind mid-file stragglers;
-- parallel files on one DC **share the worker budget** (``VEKGRAM_DL_FAIR_SHARE``:
-  window ÷ active files, min 2) and the per-DC in-flight window itself **adapts**
-  (``VEKGRAM_DL_ADAPTIVE_WINDOW``: +1/s on success, halved on flood/timeout —
-  tdesktop's download window), so a 2 GB download and a 5 MB rename both finish;
-- a **short read before the known end of the file is a retry, not EOF** — a
-  truncated stream now raises ``IncompleteDownload`` instead of ending silently;
-- ``FILE_MIGRATE_X``/``NETWORK_MIGRATE_X`` on a chunk continues the download on a
-  media session of the new DC with all progress kept;
-- a CDN chunk that fails its hash is **re-fetched once from the master DC**
-  (``cdn_supported=False``) instead of failing the file;
-- a whole-transfer **watchdog** fails only on zero progress for
-  ``VEKGRAM_STALL_S`` (15 s) — a slow-but-alive tail is not killed at a fixed cliff;
-- media sessions that just finished a transfer stay **warm** for
-  ``VEKGRAM_MEDIA_WARM_GRACE`` (60 s), so a burst of files pays the auth handshake
-  once per burst.
+- a chunk that answers **500/503** is retried by its worker with exponential backoff
+  (1, 2, 4, … 30 s, capped per part) while cutting the shared pacer — the download
+  slows down and keeps going instead of one bad chunk ending the file;
+- a ``FLOOD_WAIT`` makes the worker sleep **exactly the server-asked amount** and
+  re-acquires the pacer before re-firing;
+- connection-drop/timeout retries **rotate to another session of the pool**
+  (``pool[(at + busy) % len(pool)]``), so one dead connection does not re-fire
+  every in-flight chunk at once;
+- the CDN path uses a **temporary session per file** with a flat token bucket and
+  verifies each chunk against the file hashes the server provided;
+- a download that ends short of its declared size raises ``IncompleteDownload``
+  instead of returning a silently truncated file.

@@ -53,39 +53,20 @@ class _Client:
     get_file = pyrogram.Client.get_file
     handle_download = pyrogram.Client.handle_download
     read_ahead_slots = pyrogram.Client.read_ahead_slots
-    disk_write_slots = pyrogram.Client.disk_write_slots
     MAX_READ_AHEAD_CHUNKS = pyrogram.Client.MAX_READ_AHEAD_CHUNKS
-    MAX_DISK_WRITE_CHUNKS = pyrogram.Client.MAX_DISK_WRITE_CHUNKS
     MEDIA_POOL_CAP = pyrogram.Client.MEDIA_POOL_CAP
     _media_pool = pyrogram.Client._media_pool
-    _cdn_pool = pyrogram.Client._cdn_pool
-    _dc_file_slot = pyrogram.Client._dc_file_slot
-    wire_profile = None
-    dc_small_file_cap = 4
-    dc_large_file_cap = 2
-    small_file_bytes = 20 * 1024 * 1024
-    _get_cdn_session_pool = pyrogram.Client._get_cdn_session_pool
     executor = None
     crypto_executor = None
 
     def __init__(self, parts):
-        from concurrent.futures import ThreadPoolExecutor
-
         self.name = "test"
         self.get_file_semaphore = asyncio.Semaphore(1)
         self._media_pool_demand = {}
         self._transfer_shared = {}
-        self._dc_file_slots = {}
         self._media_pool_users = {}
-        self._cdn_pool_demand = {}
-        self._cdn_sessions_locks = {}
-        self.cdn_session_pools = {}
-        self._session_creation_gate = asyncio.Semaphore(4)
         self.me = SimpleNamespace(is_bot=True, is_premium=False)
-        self.transfer_metrics = pyrogram.client.TransferMetrics()
         self.session = _Session(parts)
-        self.loop = asyncio.get_running_loop()
-        self.executor = ThreadPoolExecutor(4, thread_name_prefix="FakeIO")
 
     async def get_session(self, dc_id, is_media=False):
         return self.session
@@ -200,9 +181,7 @@ async def test_a_download_touches_the_disk_from_the_executor(tmp_path, blocking_
     finally:
         client.executor.shutdown()
 
-    # chunk writes ride the executor too (offloaded pwrite); the lifecycle
-    # calls must appear in order regardless
-    assert [c for c in client.executor.calls if c in expected] == expected
+    assert client.executor.calls == expected
     assert blocking_calls and not any(on_loop for _, on_loop in blocking_calls)
 
     if result is None:
@@ -239,10 +218,6 @@ class _CdnSession:
     def __init__(self, plain):
         self.plain = plain
         self.stopped = False
-        self.is_started = asyncio.Event()
-        self.is_started.set()
-        self.is_restarting = False
-        self.last_used = 0.0
 
     async def invoke(self, query, **kwargs):
         if query.offset == 0:
@@ -292,9 +267,7 @@ async def test_a_cdn_download_that_ends_early_fails_and_leaves_no_file(tmp_path)
         )
 
     assert (info.value.expected, info.value.received) == (SIZE, CHUNK)
-    # the CDN pool lease is released back (vekgram pools CDN sessions per DC
-    # instead of stopping the one session after every file)
-    assert client._cdn_pool_demand == {}
+    assert cdn.stopped
     assert not os.listdir(tmp_path)
 
 
@@ -318,9 +291,6 @@ class _UpdatesClient:
 
         self.dispatcher = _Dispatcher()
         self._recover_too_long = lambda key, pts: None
-        self._last_seq = None
-        self._recover_seq_gap = lambda: None
-        self._rebuild_loop_bound_state = lambda: None
 
     async def _save_update_state(self, state):
         self.states.append(state)

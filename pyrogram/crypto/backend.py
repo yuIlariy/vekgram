@@ -17,16 +17,11 @@
 #  along with Pyrogram.  If not, see <http://www.gnu.org/licenses/>.
 
 try:
-    import swiftcrypto as warpcrypto
+    import warpcrypto
 
-    BACKEND = "swiftcrypto"
+    BACKEND = "warpcrypto"
 except ImportError:
-    try:
-        import warpcrypto
-
-        BACKEND = "warpcrypto"
-    except ImportError:
-        raise ImportError(
-            "vekgram needs a cryptography backend: install 'vekgram[swift]' "
-            "(swiftcrypto) or 'vekgram[fast]' (warpcrypto)"
-        )
+    raise ImportError(
+        "vekgram needs its Rust crypto backend 'warpcrypto', a core dependency "
+        "of vekgram: pip install warpcrypto"
+    )

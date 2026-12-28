@@ -32,7 +32,6 @@ from pyrogram.file_id import FileId, FileType, PHOTO_TYPES
 
 DEFAULT_DOWNLOAD_DIR = "downloads/"
 STORY_MEDIA = ("photo", "video")
-SMALL_FILE_PRIORITY_MAX = 8 * 1024 * 1024  # files up to 8 MiB get download priority 1
 
 
 def safe_file_name(file_name: str) -> str:
@@ -127,7 +126,7 @@ async def download_paid_media(
     progress_args: tuple
 ) -> Optional[List[Union[str, BinaryIO]]]:
     directory, name = os.path.split(file_name)
-    items = []
+    results = []
 
     for index, item in enumerate(media):
         item_name = name
@@ -136,37 +135,17 @@ async def download_paid_media(
             stem, extension = os.path.splitext(name)
             item_name = "{}_{}{}".format(stem, index + 1, extension)
 
-        items.append((item, os.path.join(directory, item_name)))
-
-    if not block:
-        # fire-and-forget, same as a single non-blocking download
-        for item, item_name in items:
-            await client.download_media(
-                item,
-                file_name=item_name,
-                in_memory=in_memory,
-                block=False,
-                progress=progress,
-                progress_args=progress_args
-            )
-
-        return None
-
-    # a paid album is several independent files: download them in parallel,
-    # bounded by the client's get_file_semaphore like any other download
-    results = await asyncio.gather(*(
-        client.download_media(
+        result = await client.download_media(
             item,
-            file_name=item_name,
+            file_name=os.path.join(directory, item_name),
             in_memory=in_memory,
-            block=True,
+            block=block,
             progress=progress,
             progress_args=progress_args
         )
-        for item, item_name in items
-    ))
 
-    results = [r for r in results if r is not None]
+        if result is not None:
+            results.append(result)
 
     return results or None
 
@@ -179,8 +158,7 @@ class DownloadMedia:
         in_memory: bool = False,
         block: bool = True,
         progress: Optional[Callable] = None,
-        progress_args: tuple = (),
-        priority: Optional[int] = None
+        progress_args: tuple = ()
     ) -> Optional[Union[str, BinaryIO]]:
         """Download the media from a message.
 
@@ -216,12 +194,6 @@ class DownloadMedia:
                 Extra custom arguments for the progress callback function.
                 You can pass anything you need to be available in the progress callback scope; for example, a Message
                 object or a Client instance in order to edit the message with the updated progress status.
-
-            priority (``int``, *optional*):
-                Download queue priority: higher values are served first when the
-                ``VEKGRAM_MAX_CONCURRENT_DOWNLOADS`` slots are all busy. By default,
-                files up to 8 MiB get priority 1 and bigger files 0, so quick
-                downloads of small files jump ahead of big background transfers.
 
         Other Parameters:
             current (``int``):
@@ -359,12 +331,8 @@ class DownloadMedia:
                 extension
             )
 
-        if priority is None:
-            # small files (quick renames, thumbnails) jump ahead of big transfers
-            priority = 1 if 0 < file_size <= SMALL_FILE_PRIORITY_MAX else 0
-
         downloader = self.handle_download(
-            (file_id_obj, directory, file_name, in_memory, file_size, progress, progress_args, priority)
+            (file_id_obj, directory, file_name, in_memory, file_size, progress, progress_args)
         )
 
         if block:

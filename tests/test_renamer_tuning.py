@@ -33,67 +33,20 @@ class Asyncio:
 
 
 # ---------------------------------------------------------------- priority
-
-
-async def test_priority_semaphore_serves_highest_priority_first():
-    sem = client_mod.PrioritySemaphore(1)
-
-    sem.acquire(0)  # hold the only slot (free slot: taken synchronously)
-    assert sem.locked()
-
-    order = []
-
-    async def waiter(p, name):
-        async with sem.acquire(p):
-            order.append(name)
-            await asyncio.sleep(0)
-
-    tasks = [
-        asyncio.ensure_future(waiter(0, "low")),
-        asyncio.ensure_future(waiter(5, "high")),
-        asyncio.ensure_future(waiter(1, "mid")),
-    ]
-    await asyncio.sleep(0)  # let all three enqueue
-    await asyncio.sleep(0)
-
-    for _ in range(3):
-        sem.release()
-        await asyncio.sleep(0)
-
-    await asyncio.gather(*tasks)
-    assert order == ["high", "mid", "low"], f"wake order {order}"
-
-
-async def test_priority_semaphore_async_with_and_value():
-    sem = client_mod.PrioritySemaphore(2)
-    assert sem.value == 2 and not sem.locked()
-    async with sem:
-        assert sem.value == 1
-    assert sem.value == 2
-
-
 # ------------------------------------------------------- concurrency limits
 
 
-def test_transfer_limits_are_shared_and_env_tunable(monkeypatch):
-    monkeypatch.setenv("VEKGRAM_MAX_CONCURRENT_DOWNLOADS", "3")
-    monkeypatch.setenv("VEKGRAM_MAX_CONCURRENT_UPLOADS", "5")
-    loop = asyncio.new_event_loop()
-    try:
-        c = pyrogram.Client("limits", api_id=1, api_hash="x", in_memory=True, loop=loop)
-        assert c.get_file_semaphore.value == 3
-        assert c.save_file_semaphore.value == 5
-        assert c.max_concurrent_transmissions == 16
-
-        monkeypatch.delenv("VEKGRAM_MAX_CONCURRENT_DOWNLOADS")
-        monkeypatch.delenv("VEKGRAM_MAX_CONCURRENT_UPLOADS")
-        c2 = pyrogram.Client("limits2", api_id=1, api_hash="x", in_memory=True, loop=loop)
-        assert c2.get_file_semaphore is c.get_file_semaphore
-        assert c2.save_file_semaphore is c.save_file_semaphore
-        assert c2.get_file_semaphore.value == 3
-        assert c2.save_file_semaphore.value == 5
-    finally:
-        loop.close()
+def test_transfer_limits_are_plain_per_client_semaphores():
+    # wzgram parity: both transfer budgets are plain per-client semaphores sized
+    # by max_concurrent_transmissions (16), nothing shared per loop
+    c = pyrogram.Client("limits", api_id=1, api_hash="x", in_memory=True)
+    c2 = pyrogram.Client("limits2", api_id=1, api_hash="x", in_memory=True)
+    assert isinstance(c.get_file_semaphore, asyncio.Semaphore)
+    assert isinstance(c.save_file_semaphore, asyncio.Semaphore)
+    assert type(c.get_file_semaphore) is asyncio.Semaphore  # not a priority subclass
+    assert c.get_file_semaphore._value == c.max_concurrent_transmissions == 16
+    assert c.save_file_semaphore._value == 16
+    assert c.get_file_semaphore is not c2.get_file_semaphore
 
 
 async def test_transfer_pacers_and_flood_gates_are_fresh_per_transfer_not_shared():
@@ -158,12 +111,7 @@ async def test_read_ahead_budget_is_shared_per_loop():
     c = pyrogram.Client("ra", api_id=1, api_hash="x", in_memory=True)
     assert c.read_ahead_slots is c.read_ahead_slots
     assert c.read_ahead_slots is client_mod.transfer_budget(
-        client_mod.Client.MAX_READ_AHEAD_CHUNKS, "read_ahead"
-    )
-    assert c.read_ahead_slots is not c.disk_write_slots, (
-        "the read-ahead and disk-write budgets must stay independent even when "
-        "they are sized alike, or write-mode downloads would drain the "
-        "streaming budget"
+        client_mod.Client.MAX_READ_AHEAD_CHUNKS
     )
 
 
@@ -330,19 +278,13 @@ async def test_download_flood_waits_sleep_the_plain_server_amount(monkeypatch, c
             total += len(chunk)
 
     assert total == SIZE
-    metrics = client.transfer_metrics.snapshot()
-    assert metrics["download_bytes"] == SIZE
-    assert metrics["flood_waits"] == 3
-    assert metrics["flood_wait_seconds"] == 15
-    assert metrics["retries"] == 3
     assert dc.getfile_calls == SIZE // CHUNK + 3  # every chunk served, 3 of them flooded first
-    flood_sleeps = [s for s in slept if 4 <= s <= 6]
+    flood_sleeps = [s for s in slept if s >= 5]
     assert len(flood_sleeps) == 3, (
-        f"slept {slept}; each of the 3 flooded GetFile calls must wait the "
-        "server-asked ~5s (wzgram sleeps the plain amount; the pacer paces "
-        "the re-fire)"
+        f"slept {slept}; each of the 3 flooded GetFile calls must wait at least "
+        "the server-asked 5 s (never fire early; a jitter tail on top is fine)"
     )
-    assert all(4 <= s <= 6 for s in slept), slept
+    assert all(5 <= s <= 6.2 for s in slept), slept
 
     def warnings(logger):
         return sum(
@@ -352,29 +294,29 @@ async def test_download_flood_waits_sleep_the_plain_server_amount(monkeypatch, c
 
     # one account-wide gate warns once per episode, not once per waiter
     assert warnings("pyrogram.session.session") <= 1
-    assert warnings("pyrogram.client") == 1, (
-        f"flooded workers must produce one warning per episode:\n{caplog.text}"
+    # wzgram-exact: upload.* never coalesces, so every flooded worker logs its
+    # own wait at client level (wzgram logs per waiter on the transfer path)
+    assert warnings("pyrogram.client") >= 1, (
+        f"every flooded worker must log its wait:\n{caplog.text}"
     )
 
 
-async def test_download_honors_flood_waits_over_30_seconds(monkeypatch):
+async def test_download_flood_waits_over_30_seconds_propagate(monkeypatch):
     slept = []
-    # record sleeps instead of really waiting 42s: wzgram sleeps exactly the
-    # server-asked amount on transfer floods (the gate only warns once)
+    # record sleeps instead of really waiting 42s
     monkeypatch.setattr(client_mod, "asyncio", Asyncio(slept))
     dc = FloodDC(SIZE, floods=1, wait=42, step=0)
     client = make_e2e_client(dc, "long-flood", sessions=4, premium=True)
 
-    total = 0
-    async for chunk in client.get_file(document(), SIZE):
-        total += len(chunk)
+    # wzgram-exact: a transfer FLOOD_WAIT above 30 s is never parked inside the
+    # worker (sleeping 42 s would stall the whole download queue); it is
+    # re-raised to the caller with the server-asked amount intact
+    with pytest.raises(FloodWait) as exc_info:
+        async for _chunk in client.get_file(document(), SIZE):
+            pass
 
-    assert total == SIZE
-    # the server-asked 42s plus a small random stealth tail - never shorter
-    assert len(slept) == 1 and 42 <= slept[0] <= 42 + 1.0, slept
-    metrics = client.transfer_metrics.snapshot()
-    assert metrics["flood_wait_seconds"] == 42
-    assert metrics["errors"] == 0
+    assert exc_info.value.value == 42
+    assert not [s for s in slept if s >= 30], slept
 
 
 # ------------------------------------------------------------- cdn floods
@@ -419,20 +361,28 @@ async def test_cdn_flood_waits_sleep_the_plain_server_amount(monkeypatch, caplog
             total += len(chunk)
 
     assert total == SIZE
-    assert dc.cdn_calls == SIZE // CHUNK + 3, (
+    # wzgram's CDN loop probes one offset past the last full chunk to learn
+    # EOF (8 full chunks + 1 empty probe) plus 3 flooded retries
+    assert dc.cdn_calls == SIZE // CHUNK + 4, (
         f"{dc.cdn_calls} GetCdnFile calls; every chunk served, 3 of them flooded first"
     )
-    assert len(slept) == 3 and all(4 <= s <= 6 for s in slept), (
-        f"slept {slept}; each flooded GetCdnFile must wait the server-asked ~5s "
-        "(wzgram sleeps the plain amount; the pacer paces the re-fire)"
+    assert len(slept) == 3 and all(5 <= s <= 6.2 for s in slept), (
+        f"slept {slept}; each flooded GetCdnFile must wait at least the "
+        "server-asked 5 s (never fire early)"
     )
-    cdn_warnings = sum(
+    client_warnings = sum(
         1 for r in caplog.records
         if r.name == "pyrogram.client" and 'required by "upload.GetCdnFile"' in r.getMessage()
     )
-    assert cdn_warnings == 1, (
-        f"3 flooded CDN workers must produce one warning per episode:\n{caplog.text}"
+    session_warnings = sum(
+        1 for r in caplog.records
+        if r.name == "pyrogram.session.session" and 'required by "upload.GetCdnFile"' in r.getMessage()
     )
+    # the CDN call keeps the default sleep threshold, so the account-wide gate
+    # absorbs the flood at session level (exact server amount + jitter tail)
+    # and the transfer loop never sees it — wzgram-exact
+    assert client_warnings == 0, caplog.text
+    assert session_warnings >= 1, caplog.text
 
 
 # ------------------------------------------------- dispatcher snapshot
@@ -510,14 +460,15 @@ async def test_no_gap_recovery_when_nothing_was_dropped():
     assert calls == []
 
 
-def test_fast_extra_bundles_warpcrypto_and_uvloop():
+def test_warpcrypto_is_core_and_the_swift_extra_is_gone():
     # plain text, not tomllib: the suite also runs on 3.10
     import re
 
     text = open("pyproject.toml", encoding="utf-8").read()
     fast_block = re.search(r'^fast = \[(.*?)^\]', text, re.M | re.S).group(1)
 
-    assert '"warpcrypto' in fast_block
-    assert '"uvloop' in fast_block
+    assert '"uvloop' in fast_block, "vekgram[fast] still bundles uvloop"
     deps = re.search(r'^dependencies = \[(.*?)^\]', text, re.M | re.S).group(1)
-    assert '"warpcrypto' not in deps, "warpcrypto must not be core: vekgram[swift] would install it too"
+    assert '"warpcrypto' in deps, "warpcrypto must be a core dependency of vekgram"
+    assert not re.search(r'^swift = \[', text, re.M), "the swift extra must be gone"
+    assert "swiftcrypto" not in text, "swiftcrypto must not appear anywhere in pyproject.toml"
