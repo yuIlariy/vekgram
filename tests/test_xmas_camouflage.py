@@ -174,30 +174,57 @@ def test_default_ping_interval_matches_official_clients():
     assert out.stdout.strip() == "12.0"
 
 
-async def test_ping_is_skipped_while_the_link_is_busy(monkeypatch):
+async def test_ping_fires_on_cadence_even_while_the_link_is_busy(monkeypatch):
+    # The server-side disconnect timer only resets on a new
+    # ping_delay_disconnect (core.telegram.org/mtproto/service_messages), not on
+    # ordinary traffic - so a busy link must still be pinged on cadence.
+    # Skipping pings while busy let the server close an active connection
+    # mid-transfer disconnect_delay seconds after the last ping (the v4.9.0
+    # instability: recurring net disconnections, then -404 auth key errors).
     clock = _clock(monkeypatch)
     s, sent = salt_session(monkeypatch, clock)
     monkeypatch.setattr(Session, "PING_INTERVAL", 0.01)
 
     async def keep_the_link_busy():
         while True:
-            # a packet just arrived; +60 makes the skip decision independent
-            # of runner scheduling (a starved busy-loop would otherwise let
-            # one ping through on a loaded CI box)
-            s.last_packet_received = _time.monotonic() + 60
+            s.last_packet_received = _time.monotonic()  # a packet just arrived
             await asyncio.sleep(0.002)
 
     busy = asyncio.ensure_future(keep_the_link_busy())
     s.ping_task = asyncio.ensure_future(s.ping_worker())
     try:
-        await _wait_until(lambda: len(sent) >= 3 or s.ping_task.done(), timeout=5)
-        await asyncio.sleep(0.05)
+        assert await _wait_until(
+            lambda: any(c == raw.functions.PingDelayDisconnect.ID for c, _ in sent), timeout=5
+        ), "a busy link must still be pinged on cadence"
     finally:
         busy.cancel()
         await asyncio.wait_for(s.stop(), timeout=5)
 
-    pings = [c for c, _ in sent if c == raw.functions.PingDelayDisconnect.ID]
-    assert pings == [], "a busy link must not be pinged - official clients skip keepalives on traffic"
+
+async def test_ping_disconnect_delay_covers_the_jittered_cadence(monkeypatch):
+    # core.telegram.org/mtproto/service_messages: ping every 60 s ->
+    # disconnect_delay 75 s. The delay must exceed the longest possible gap
+    # between pings (interval x 1.2 jitter) and keep the classic 25 s floor.
+    import math
+
+    clock = _clock(monkeypatch)
+    s, _ = salt_session(monkeypatch, clock)
+
+    for interval in (0.01, 5, 12, 30, 60, 120):
+        monkeypatch.setattr(Session, "PING_INTERVAL", float(interval))
+        monkeypatch.setattr(Session, "MEDIA_PING_INTERVAL", float(interval))
+        delay = s.ping_disconnect_delay
+        assert delay == max(Session.WAIT_TIMEOUT + 10, math.ceil(interval * 1.25))
+        assert delay > interval * 1.2, "delay must cover the jittered cadence"
+
+    # default cadence: 60 s ping -> 75 s delay (the official doc's example)
+    monkeypatch.setattr(Session, "PING_INTERVAL", 60.0)
+    assert s.ping_disconnect_delay == 75
+    # media sessions use their own interval
+    monkeypatch.setattr(Session, "MEDIA_PING_INTERVAL", 30)
+    s.is_media = True
+    assert s.ping_disconnect_delay == 38  # ceil(30 * 1.25), above the 25 s floor
+    s.is_media = False
 
 
 async def test_ping_fires_when_the_link_has_been_quiet(monkeypatch):
@@ -657,16 +684,17 @@ async def test_small_messages_on_the_main_session_share_one_container(monkeypatc
     monkeypatch.setattr(Session, "BATCH_FLUSH_MIN_MS", 1.0)
     monkeypatch.setattr(Session, "BATCH_FLUSH_MAX_MS", 2.0)
 
-    await s.send(raw.functions.Ping(ping_id=1), wait_response=False)
-    await s.send(raw.functions.Ping(ping_id=2), wait_response=False)
-    await s.send(raw.functions.Ping(ping_id=3), wait_response=False)
+    # keepalives bypass the batch, so use a plain small query here
+    await s.send(raw.functions.help.GetConfig(), wait_response=False)
+    await s.send(raw.functions.help.GetConfig(), wait_response=False)
+    await s.send(raw.functions.help.GetConfig(), wait_response=False)
     await asyncio.sleep(0.05)  # let the jittered flush fire
 
     containers = [b for b in bodies if TLObject.read(_BytesIO(b)).ID == MsgContainer.ID]
     assert len(containers) == 1, f"expected one container, got {len(bodies)} sends"
     inner = TLObject.read(_BytesIO(containers[0])).messages
     assert len(inner) == 3
-    assert [m.body.ID for m in inner] == [raw.functions.Ping.ID] * 3
+    assert [m.body.ID for m in inner] == [raw.functions.help.GetConfig.ID] * 3
 
 
 async def test_media_sessions_bypass_batching(monkeypatch):
@@ -689,7 +717,7 @@ async def test_a_big_message_flushes_the_pending_batch_first(monkeypatch):
     monkeypatch.setattr(Session, "MSG_BATCH", True)
     monkeypatch.setattr(Session, "BATCH_MAX_BYTES", 64)
 
-    await s.send(raw.functions.Ping(ping_id=1), wait_response=False)
+    await s.send(raw.functions.help.GetConfig(), wait_response=False)
 
     class _Big:
         QUALNAME = "functions.test.Big"
@@ -701,7 +729,7 @@ async def test_a_big_message_flushes_the_pending_batch_first(monkeypatch):
     await asyncio.sleep(0.05)
 
     ids = [int.from_bytes(b[:4], "little") for b in bodies]
-    # first the container with the ping, then the big message alone
+    # first the container with the small message, then the big message alone
     assert ids[0] == MsgContainer.ID and ids[1] == 0
 
 

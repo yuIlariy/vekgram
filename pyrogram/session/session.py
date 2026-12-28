@@ -19,6 +19,7 @@
 import asyncio
 import bisect
 import logging
+import math
 import os
 import random
 import struct
@@ -746,6 +747,18 @@ class Session:
             return self.MEDIA_PING_INTERVAL
         return self.PING_INTERVAL
 
+    @property
+    def ping_disconnect_delay(self) -> int:
+        # The server closes the connection disconnect_delay seconds after the
+        # last ping_delay_disconnect unless a new one arrives
+        # (core.telegram.org/mtproto/service_messages: "if the client sends
+        # these pings once every 60 seconds, it may set disconnect_delay equal
+        # to 75 seconds") - so the ping cadence must stay strictly below the
+        # delay, whatever the traffic looks like. Scale it with the interval
+        # (x1.25 covers the ±20% cadence jitter) and keep the old 25 s floor
+        # (WAIT_TIMEOUT + 10) for short intervals, which is what wzgram sent.
+        return max(self.WAIT_TIMEOUT + 10, math.ceil(self.ping_interval * 1.25))
+
     async def ping_worker(self):
         log.info("PingTask started")
 
@@ -753,32 +766,29 @@ class Session:
             try:
                 # keepalives at exact intervals are a bot fingerprint; a human
                 # client's ping cadence drifts - jitter ±20%
-                await asyncio.wait_for(
-                    self.ping_task_event.wait(),
-                    self.ping_interval * random.uniform(0.8, 1.2),
-                )
+                interval = self.ping_interval * random.uniform(0.8, 1.2)
+                await asyncio.wait_for(self.ping_task_event.wait(), interval)
             except asyncio.TimeoutError:
                 pass
             else:
                 break
 
-            # any received packet is proof of life (tdlib SessionConnection,
-            # tdesktop onReceivedSome): while traffic flows, skip the keepalive -
-            # a human client does not ping a connection that is busy
-            interval = self.ping_interval * random.uniform(0.8, 1.2)
-
             try:
-                if time.monotonic() - self.last_packet_received < interval:
-                    pass  # busy link: the ping would only add chatter
-                else:
-                    if getattr(self.client, "wire_profile", None) is not None:
-                        self.client.wire_profile.record_ping()
+                # The server-side disconnect timer is only reset by a new
+                # ping_delay_disconnect, not by ordinary traffic, so the ping
+                # goes out on every cadence even while the link is busy -
+                # official clients do exactly this (gotd's pingLoop sends on
+                # an interval unconditionally; tdlib's Ping actor likewise).
+                # Skipping it on a busy link let the server close an active
+                # connection mid-transfer 25 s after the last ping.
+                if getattr(self.client, "wire_profile", None) is not None:
+                    self.client.wire_profile.record_ping()
 
-                    await self.send(
-                        raw.functions.PingDelayDisconnect(
-                            ping_id=0, disconnect_delay=self.WAIT_TIMEOUT + 10
-                        ), False
-                    )
+                await self.send(
+                    raw.functions.PingDelayDisconnect(
+                        ping_id=0, disconnect_delay=self.ping_disconnect_delay
+                    ), False
+                )
 
                 await self.flush_acks()
             except (OSError, TimeoutError, RPCError):
@@ -1041,17 +1051,22 @@ class Session:
         self._last_wire_send = now
         wp.record_packet(size)
 
-    def _batchable(self, serialized: bytes) -> bool:
+    def _batchable(self, data: TLObject, serialized: bytes) -> bool:
         """Whether this message may join the pending container batch.
 
         Media/CDN sessions carry bulk parts and bypass coalescing (tdesktop
         does the same for file-transfer connections); anything big goes out
-        on its own immediately.
+        on its own immediately. Keepalives never batch either: the server's
+        disconnect timer only resets on a ping_delay_disconnect of its own,
+        so a ping must not wait in a container for the next flush.
         """
         if not Session.MSG_BATCH:
             return False
 
         if self.is_media or self.is_cdn:
+            return False
+
+        if isinstance(data, (raw.functions.Ping, raw.functions.PingDelayDisconnect)):
             return False
 
         return len(serialized) <= Session.BATCH_MAX_BYTES
@@ -1074,6 +1089,11 @@ class Session:
         if not batch:
             return
 
+        # msg_id is assigned before the batch lock is taken, so concurrent sends
+        # can buffer out of order; a container must list its messages in msg_id
+        # order - the server flags a lower msg_id arriving after a higher one
+        # as bad_msg_notification 16 ("msg_id too low")
+        batch.sort(key=lambda item: item[0].msg_id)
         container = MsgContainer([m for m, _ in batch])
         serialized = container.write()
 
@@ -1123,7 +1143,7 @@ class Session:
 
         delivered = False
 
-        if self._batchable(serialized):
+        if self._batchable(data, serialized):
             # buffer into the pending container; flushed within 5-30 ms by the
             # timer task, immediately when the buffer is full, or before the next
             # non-batchable message (ordering)
@@ -1292,9 +1312,15 @@ class Session:
             try:
                 return await asyncio.shield(task)
             finally:
-                self._inflight.pop(key, None)
+                self._inflight_pop(key, task)
 
         return await self._invoke_locked(query, retries, timeout, sleep_threshold)
+
+    def _inflight_pop(self, key, task) -> None:
+        # only drop our own entry: a later caller may already have stored a
+        # fresh task under the same key while this one was finishing
+        if self._inflight.get(key) is task:
+            self._inflight.pop(key, None)
 
     def _inflight_key(self, query):
         """Coalescing key for identical in-flight queries, or None to skip.

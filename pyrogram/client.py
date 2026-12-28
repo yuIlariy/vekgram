@@ -3736,6 +3736,12 @@ class Client(Methods):
         is_current_dc = await self.storage.dc_id() == dc_id
 
         if not temporary and is_current_dc and not is_media:
+            if getattr(self.session, "auth_key_rejected", False):
+                # the DC forgot the main session's auth key (-404 x
+                # KEY_REJECTIONS): build a fresh key, persist it and swap the
+                # session in, so the client recovers on its own instead of
+                # looping on refusals until the process is restarted
+                await self._recreate_main_session(dc_id)
             return self.session
 
         sessions = self.media_sessions if is_media else self.sessions
@@ -3839,6 +3845,46 @@ class Client(Methods):
                 sessions[dc_id] = session
 
             return session
+
+    async def _recreate_main_session(self, dc_id: int) -> None:
+        """Replace the main session after its auth key was refused (-404) on this DC."""
+        lock = self._session_locks.setdefault((dc_id, False), asyncio.Lock())
+
+        async with lock:
+            if not getattr(self.session, "auth_key_rejected", False):
+                return  # another caller already rebuilt it
+
+            old = self.session
+            server_address = await self.storage.server_address()
+            port = await self.storage.port()
+
+            async with self._session_creation_gate:
+                auth_key = await Auth(
+                    self,
+                    dc_id,
+                    await self.storage.test_mode(),
+                    server_address=server_address,
+                    port=port
+                ).create()
+
+            # persist before anyone can use it, so a crash right after keeps
+            # the working key rather than a refused one
+            await self.storage.auth_key(auth_key)
+
+            session = Session(
+                self,
+                dc_id,
+                auth_key,
+                await self.storage.test_mode(),
+                server_address=server_address,
+                port=port,
+                crypto_executor=self.crypto_executor,
+            )
+            self.session = session
+            utils.run_in_background(old.stop())
+
+            async with self._session_creation_gate:
+                await session.start(max_attempts=Session.MAX_RETRIES)
 
     def _transfer_server_error_gate(self, dc_id: int) -> FloodWaitGate:
         return transfer_server_error_gate(self, dc_id)
