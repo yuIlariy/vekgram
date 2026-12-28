@@ -118,7 +118,10 @@ async def test_read_ahead_budget_is_shared_per_loop():
 # ------------------------------------------------------------------- ping
 
 
-async def test_media_sessions_ping_slower_than_main_session():
+async def test_every_session_pings_on_the_same_stable_cadence():
+    # one cadence for main, media and CDN sessions: 5 s ping with a 25 s
+    # disconnect_delay - 20 s of slack, so the server never closes a live
+    # connection and forgets the auth key (the -404 loop)
     class C:
         name = "t"
 
@@ -126,9 +129,10 @@ async def test_media_sessions_ping_slower_than_main_session():
     media = Session(C(), 1, b"\x00" * 256, False, is_media=True)
     cdn = Session(C(), 1, b"\x00" * 256, False, is_cdn=True)
 
-    assert main.ping_interval == Session.PING_INTERVAL == 60
-    assert media.ping_interval == Session.MEDIA_PING_INTERVAL == 30
-    assert cdn.ping_interval == Session.MEDIA_PING_INTERVAL == 30
+    for s in (main, media, cdn):
+        assert s.PING_INTERVAL == 5
+        assert s.ping_disconnect_delay == Session.WAIT_TIMEOUT + 10 == 25
+        assert not hasattr(Session, "MEDIA_PING_INTERVAL")
 
 
 # -------------------------------------------------------------- dispatcher

@@ -19,7 +19,6 @@
 import asyncio
 import bisect
 import logging
-import math
 import os
 import random
 import struct
@@ -109,11 +108,13 @@ class Session:
     MAX_RETRIES = 10
     KEY_REJECTIONS = int(os.environ.get("VEKGRAM_KEY_REJECTIONS", 3))
     ACKS_THRESHOLD = 10
-    # Official clients keep the main connection alive with a ~60 s ping
-    # (TDLib's default PingInterval is 60 s + 15 s timeout; tdesktop pings
-    # RTT-based and only force-pings after 45 s idle). A 5 s metronome is a bot
-    # fingerprint, so 60 s is the default now; VEKGRAM_PING_INTERVAL overrides.
-    PING_INTERVAL = float(os.environ.get("VEKGRAM_PING_INTERVAL", 60))
+    # Keepalive every 5 s with disconnect_delay = WAIT_TIMEOUT + 10 (25 s) -
+    # the proven-stable pairing, with 20 s of slack: the server only resets its
+    # disconnect timer on a new ping_delay_disconnect (not on ordinary
+    # traffic), so even a heavily stalled event loop cannot let the server close
+    # an active connection and forget the key (the -404 auth-key loop).
+    # VEKGRAM_PING_INTERVAL overrides.
+    PING_INTERVAL = float(os.environ.get("VEKGRAM_PING_INTERVAL", 5))
     # A request whose pong sits behind other traffic is extended instead of
     # timing out, while packets keep arriving (tdlib SessionConnection resets
     # liveness on ANY packet; tdesktop onReceivedSome) - at most this many times
@@ -130,7 +131,6 @@ class Session:
     BATCH_MAX_MSGS = int(os.environ.get("VEKGRAM_BATCH_MAX_MSGS", 16))
     BATCH_FLUSH_MIN_MS = float(os.environ.get("VEKGRAM_BATCH_FLUSH_MIN_MS", 5))
     BATCH_FLUSH_MAX_MS = float(os.environ.get("VEKGRAM_BATCH_FLUSH_MAX_MS", 30))
-    MEDIA_PING_INTERVAL = int(os.environ.get("VEKGRAM_MEDIA_PING_INTERVAL", 30))
     STORED_MSG_IDS_MAX_SIZE = 1000 * 2
     MAX_SKEW_AHEAD = 30
     MAX_SKEW_BEHIND = 300
@@ -740,34 +740,23 @@ class Session:
                 pass
 
     @property
-    def ping_interval(self) -> float:
-        # media/CDN pool sessions only move file bytes; a 5s keepalive on each
-        # of a dozen pooled sessions is background chatter, not liveness
-        if self.is_media or self.is_cdn:
-            return self.MEDIA_PING_INTERVAL
-        return self.PING_INTERVAL
-
-    @property
     def ping_disconnect_delay(self) -> int:
         # The server closes the connection disconnect_delay seconds after the
         # last ping_delay_disconnect unless a new one arrives
-        # (core.telegram.org/mtproto/service_messages: "if the client sends
-        # these pings once every 60 seconds, it may set disconnect_delay equal
-        # to 75 seconds") - so the ping cadence must stay strictly below the
-        # delay, whatever the traffic looks like. Scale it with the interval
-        # (x1.25 covers the ±20% cadence jitter) and keep the old 25 s floor
-        # (WAIT_TIMEOUT + 10) for short intervals, which is what wzgram sent.
-        return max(self.WAIT_TIMEOUT + 10, math.ceil(self.ping_interval * 1.25))
+        # (core.telegram.org/mtproto/service_messages). Keep the classic
+        # WAIT_TIMEOUT + 10 (25 s): always far above the 5 s ping cadence, so the
+        # server never closes a live connection even if a ping is late.
+        return self.WAIT_TIMEOUT + 10
 
     async def ping_worker(self):
         log.info("PingTask started")
 
         while True:
             try:
-                # keepalives at exact intervals are a bot fingerprint; a human
-                # client's ping cadence drifts - jitter ±20%
-                interval = self.ping_interval * random.uniform(0.8, 1.2)
-                await asyncio.wait_for(self.ping_task_event.wait(), interval)
+                # ping on every cadence, exactly: the server's disconnect timer
+                # only resets on a new ping, so a late ping is a risk, never a
+                # skip - whatever the traffic looks like
+                await asyncio.wait_for(self.ping_task_event.wait(), self.PING_INTERVAL)
             except asyncio.TimeoutError:
                 pass
             else:

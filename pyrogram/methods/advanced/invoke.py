@@ -295,7 +295,17 @@ class Invoke:
             category = self._classify_query(query)
             await self.rate_limiter.acquire(category)
 
-        r = await self.session.invoke(
+        session = self.session
+        if getattr(session, "auth_key_rejected", False):
+            # the DC answered -404 KEY_REJECTIONS times in a row: the main
+            # session's auth key is dead. Rebuild the session with a fresh
+            # persisted key here on the invoke hot path (get_session alone is
+            # not enough - plain API calls go straight to self.session), so the
+            # client recovers on its own instead of looping on refusals.
+            await self._recreate_main_session(await self.storage.dc_id())
+            session = self.session
+
+        r = await session.invoke(
             query,
             retries if retries is not None else self.retries,
             timeout if timeout is not None else self.timeout,
