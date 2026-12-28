@@ -40,7 +40,7 @@ app.run()
 - **Up-to-Date** — Bot API 10.5 and the latest TL layer: Gifts, Stories, Topics, Business Accounts, Giveaways, bot settings, widgets, rich messages.
 - **Async Natively** — Fully `async`/`await` throughout. Also usable synchronously via `app.run()` for convenience.
 - **Type-hinted** — Every type and method is annotated for excellent editor support.
-- **Fast** — Boosted by a high-performance cryptography library written in Rust. `vekgram[fast]` uses [WarpCrypto](https://github.com/rjriajul/WarpCrypto) (`warpcrypto`); `vekgram[swift]` uses [SwiftCrypto](https://github.com/yuIlariy/swiftcrypto) instead. Pick one extra — each installs only its own backend.
+- **Fast** — Boosted by [WarpCrypto](https://github.com/rjriajul/WarpCrypto) (`warpcrypto`), a high-performance cryptography library written in Rust and installed as a core dependency of vekgram.
 - **Powerful** — Full access to Telegram's API for any official client action and more.
 - **Tuned for bots that move files** — priority download queue (small files jump ahead), split upload/download concurrency budgets, staggered flood-wait retries, slower keepalives on media sessions, and a default rate limiter for bots. All tunable via `VEKGRAM_*` environment variables (see [performance docs](https://vekgram.com/features/performance/)).
 
@@ -72,20 +72,18 @@ app.run()
 
 ### Installing
 
-Pick a crypto backend extra — each installs **only its own** backend (plus uvloop):
-
 ```bash
-pip install "vekgram[fast]"    # uvloop + warpcrypto (WarpCrypto)
-pip install "vekgram[swift]"   # uvloop + swiftcrypto (SwiftCrypto)
+pip install vekgram            # warpcrypto (Rust crypto) comes with it
+pip install "vekgram[fast]"    # additionally pulls in uvloop on Linux/macOS
 ```
 
 Or in `requirements.txt`:
 
 ```text
-vekgram[swift]
+vekgram
 ```
 
-Requires Python 3.10+. Both extras pull in [uvloop](https://github.com/MagicStack/uvloop) on Linux and macOS (CPython); call `uvloop.install()` yourself to use it (see the [Speedups guide](https://vekgram.com/topics/speedups/)). `vekgram[fast]` installs **uvloop + warpcrypto** and uses `warpcrypto`; `vekgram[swift]` installs **uvloop + swiftcrypto** and uses `swiftcrypto` — a plain `pip install vekgram` installs no crypto backend and will tell you to pick one of the two extras.
+Requires Python 3.10+. The Rust crypto backend [WarpCrypto](https://github.com/rjriajul/WarpCrypto) (`warpcrypto`) is a core dependency and always installed; the optional `vekgram[fast]` extra adds [uvloop](https://github.com/MagicStack/uvloop) on Linux and macOS (CPython) — call `uvloop.install()` yourself to use it (see the [Speedups guide](https://vekgram.com/topics/speedups/)).
 
 Note: vekgram ships the `pyrogram` module. If another installed distribution also provides `pyrogram`, the two shadow each other — uninstall the other distribution first (`pip uninstall <that-distribution>`).
 
@@ -116,8 +114,7 @@ Releases are fully automatic and published with **PyPI Trusted Publishing (OIDC)
 ### Credits
 
 - [Pyrogram](https://github.com/pyrogram/pyrogram) by **Dan** — the original MTProto framework.
-- [wzgram](https://github.com/rjriajul/wzgram) by **rjriajul** — the base of this fork, including [WarpCrypto](https://github.com/rjriajul/WarpCrypto), the Rust crypto backend used by `vekgram[fast]`.
-- [SwiftCrypto](https://github.com/yuIlariy/swiftcrypto) by **yuIlariy** — the Rust crypto backend used by `vekgram[swift]`, derived from WarpCrypto (which is originally based on [TgCrypto](https://github.com/delivrance/tgcrypto) by Dan).
+- [wzgram](https://github.com/rjriajul/wzgram) by **rjriajul** — the base of this fork, including [WarpCrypto](https://github.com/rjriajul/WarpCrypto), the Rust crypto backend used by vekgram (originally based on [TgCrypto](https://github.com/delivrance/tgcrypto) by Dan).
 - [Kurigram](https://github.com/kurigram-org/kurigram) by **KurimuzonAkuma** and the kurigram-org team — inspiration for several robustness fixes ported into vekgram, notably the `BadMsgNotification` resend classification (resend only wrong `msg_id`/`msg_seqno` codes 16/17/32/33, raise the rest) from kurigram PR #577.
 - [TDLib](https://github.com/tdlib/td) by the **tdlib team** — Telegram's official C++ library; its `SessionConnection` `bad_msg_notification` error-code handling (td/mtproto/SessionConnection.cpp) is the reference for the same classification, and its network/retry design informs vekgram's reconnect and flood-wait gates.
 - **vekgram** by [yuIlariy](https://t.me/xspes) ([GitHub](https://github.com/yuIlariy)).

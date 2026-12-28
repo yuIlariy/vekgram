@@ -61,30 +61,32 @@ def test_publish_workflow_stores_no_pypi_api_token():
         )
 
 
-def test_docs_workflow_installs_a_crypto_backend_extra():
-    """The docs build imports pyrogram, which needs a crypto backend since v4.4.0.
+def test_crypto_backend_is_a_core_dependency_so_every_sync_can_import_pyrogram():
+    """The docs build imports pyrogram, which needs the Rust crypto backend.
 
-    `uv sync --frozen --extra docs` alone installs neither warpcrypto nor
-    swiftcrypto, so `import pyrogram` raises ImportError, the Sphinx build
-    fails, no Pages artifact is uploaded and the deploy job is skipped -
-    vekgram.com silently stops updating. That is exactly what happened on
-    every push from v4.4.0 through v4.7.1.
+    warpcrypto is a core dependency of vekgram (since the swiftcrypto removal),
+    so any `uv sync --frozen` - including the docs build's `--extra docs` one -
+    installs it and `import pyrogram` works. Before that, the backend came from
+    an extra, and a sync without it made the Sphinx build fail, so no Pages
+    artifact was uploaded and vekgram.com silently stopped updating (what
+    happened on every push from v4.4.0 through v4.7.1).
     """
-    workflow = (ROOT / ".github" / "workflows" / "docs.yml").read_text(encoding="utf-8")
+    import re
 
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    deps = re.search(r'^dependencies = \[(.*?)^\]', pyproject, re.M | re.S).group(1)
+    assert '"warpcrypto' in deps, (
+        "warpcrypto must be a core dependency: the docs build (and every plain "
+        "install) must be able to import pyrogram without picking an extra"
+    )
+    assert "swiftcrypto" not in pyproject, "swiftcrypto must be gone from pyproject.toml"
+
+    docs_workflow = (ROOT / ".github" / "workflows" / "docs.yml").read_text(encoding="utf-8")
     sync_lines = [
-        line for line in workflow.splitlines()
+        line for line in docs_workflow.splitlines()
         if "uv sync" in line and "--frozen" in line
     ]
-
     assert sync_lines, "docs.yml must sync its dependencies with uv --frozen"
-
-    assert any(
-        "--extra fast" in line or "--extra swift" in line
-        for line in sync_lines
-    ), (
-        "docs.yml's uv sync must include a crypto backend extra (--extra fast or "
-        "--extra swift): since the backend-by-extra change, importing pyrogram "
-        "without one raises ImportError, so the docs build - and with it the "
-        "vekgram.com deploy - fails"
+    assert not any("--extra swift" in line for line in sync_lines), (
+        "the swift extra no longer exists; no workflow may install it"
     )

@@ -18,9 +18,9 @@ unchanged. Use it only for that — new code should say ``vekgram``.
     documentation all name ``pyrogram``, because that is where the classes live.
 
 vekgram requires **Python 3.10 or newer**. Nothing else has to be installed by hand: the SQLite
-driver comes with it as a wheel, and the Rust crypto backend comes with the extra you pick —
-``vekgram[fast]`` (warpcrypto) or ``vekgram[swift]`` (swiftcrypto). A plain ``pip install vekgram``
-installs no crypto backend and vekgram will say so at import time.
+driver and the Rust crypto backend ([WarpCrypto](https://github.com/rjriajul/WarpCrypto),
+``warpcrypto``) both come with vekgram as core dependencies — a plain ``pip install vekgram``
+is a complete install.
 
 
 -----
@@ -30,7 +30,8 @@ Install
 
 .. code-block:: bash
 
-    $ pip install "vekgram[fast]"     # or "vekgram[swift]" for the swiftcrypto backend
+    $ pip install vekgram             # warpcrypto (Rust crypto) is a core dependency
+    $ pip install "vekgram[fast]"     # optionally also pulls in uvloop on Linux/macOS
 
 That is the whole thing. Verify it:
 
@@ -42,10 +43,9 @@ If a version number prints, you are done.
 
 .. note::
 
-    Both extras install uvloop on Linux and macOS (CPython) plus exactly one Rust crypto
-    backend: ``vekgram[fast]`` installs **uvloop + warpcrypto**, ``vekgram[swift]`` installs
-    **uvloop + swiftcrypto** and nothing else. See :doc:`/topics/speedups` for how to enable
-    uvloop.
+    The Rust crypto backend ``warpcrypto`` is a core dependency and always installed.
+    The optional ``vekgram[fast]`` extra installs uvloop on Linux and macOS (CPython).
+    See :doc:`/topics/speedups` for how to enable uvloop.
 
 .. note::
 
@@ -64,7 +64,7 @@ environment per project avoids that entirely:
 
     $ python3 -m venv venv
     $ source venv/bin/activate        # Windows: venv\Scripts\activate
-    $ pip install "vekgram[fast]"
+    $ pip install vekgram
 
 Everything installed while it is active stays inside ``venv/``. Deleting that directory
 uninstalls it.

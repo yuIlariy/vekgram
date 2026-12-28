@@ -4,42 +4,36 @@ import pyrogram.crypto.mtproto as mtproto
 import pyrogram.session.session as session_mod
 
 
-def test_backend_prefers_swiftcrypto_when_installed():
-    try:
-        import swiftcrypto
-    except ImportError:
-        import warpcrypto
+def test_backend_is_warpcrypto():
+    import warpcrypto
 
-        assert backend.BACKEND == "warpcrypto"
-        assert backend.warpcrypto is warpcrypto
-    else:
-        assert backend.BACKEND == "swiftcrypto"
-        assert backend.warpcrypto is swiftcrypto
+    assert backend.BACKEND == "warpcrypto"
+    assert backend.warpcrypto is warpcrypto
 
 
-def test_all_crypto_call_sites_use_the_selected_backend():
+def test_all_crypto_call_sites_use_the_backend():
     assert aes.warpcrypto is backend.warpcrypto
     assert mtproto.warpcrypto is backend.warpcrypto
     assert mtproto.kdf is backend.warpcrypto.kdf
     assert session_mod.warpcrypto is backend.warpcrypto
 
 
-def test_swift_extra_bundles_swiftcrypto_and_uvloop():
+def test_warpcrypto_is_a_core_dependency_and_swiftcrypto_is_gone():
     # plain text, not tomllib: the suite also runs on 3.10
     import re
 
     text = open("pyproject.toml", encoding="utf-8").read()
-    swift_block = re.search(r'^swift = \[(.*?)^\]', text, re.M | re.S).group(1)
 
-    assert '"swiftcrypto' in swift_block
-    assert '"uvloop' in swift_block, "vekgram[swift] must bundle uvloop like vekgram[fast]"
-    fast_block = re.search(r'^fast = \[(.*?)^\]', text, re.M | re.S).group(1)
-    assert '"warpcrypto' in fast_block, "vekgram[fast] must bundle warpcrypto"
-    assert '"uvloop' in fast_block
     deps = re.search(r'^dependencies = \[(.*?)^\]', text, re.M | re.S).group(1)
-    assert '"warpcrypto' not in deps, "warpcrypto must not be a core dep (vekgram[swift] would pull it in)"
-    assert '"swiftcrypto' not in deps, "swiftcrypto must not be a core dep (vekgram[fast] would pull it in)"
-    assert '"swiftcrypto' not in fast_block and '"warpcrypto' not in swift_block, "extras must not mix backends"
+    assert '"warpcrypto' in deps, "warpcrypto must be a core dependency of vekgram"
+
+    # the swift extra and every swiftcrypto reference are gone
+    assert not re.search(r'^swift = \[', text, re.M), "the swift extra must not exist anymore"
+    assert "swiftcrypto" not in text, "swiftcrypto must not appear in pyproject.toml at all"
+
+    fast_block = re.search(r'^fast = \[(.*?)^\]', text, re.M | re.S).group(1)
+    assert '"uvloop' in fast_block, "vekgram[fast] still bundles uvloop"
+    assert '"swiftcrypto' not in fast_block
 
 
 def test_missing_backend_raises_clear_error(monkeypatch):
@@ -50,7 +44,6 @@ def test_missing_backend_raises_clear_error(monkeypatch):
 
     import pyrogram.crypto.backend as backend
 
-    monkeypatch.setitem(sys.modules, "swiftcrypto", None)
     monkeypatch.setitem(sys.modules, "warpcrypto", None)
-    with pytest.raises(ImportError, match=r"vekgram\[(swift|fast)\]"):
+    with pytest.raises(ImportError, match=r"warpcrypto"):
         importlib.reload(backend)

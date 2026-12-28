@@ -460,14 +460,15 @@ async def test_no_gap_recovery_when_nothing_was_dropped():
     assert calls == []
 
 
-def test_fast_extra_bundles_warpcrypto_and_uvloop():
+def test_warpcrypto_is_core_and_the_swift_extra_is_gone():
     # plain text, not tomllib: the suite also runs on 3.10
     import re
 
     text = open("pyproject.toml", encoding="utf-8").read()
     fast_block = re.search(r'^fast = \[(.*?)^\]', text, re.M | re.S).group(1)
 
-    assert '"warpcrypto' in fast_block
-    assert '"uvloop' in fast_block
+    assert '"uvloop' in fast_block, "vekgram[fast] still bundles uvloop"
     deps = re.search(r'^dependencies = \[(.*?)^\]', text, re.M | re.S).group(1)
-    assert '"warpcrypto' not in deps, "warpcrypto must not be core: vekgram[swift] would install it too"
+    assert '"warpcrypto' in deps, "warpcrypto must be a core dependency of vekgram"
+    assert not re.search(r'^swift = \[', text, re.M), "the swift extra must be gone"
+    assert "swiftcrypto" not in text, "swiftcrypto must not appear anywhere in pyproject.toml"

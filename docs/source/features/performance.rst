@@ -51,10 +51,9 @@ transports and do not exist here.
 Rust crypto
 -----------
 
-AES-IGE and AES-CTR run in a Rust extension picked by install extra: `WarpCrypto
-<https://github.com/rjriajul/WarpCrypto>`_ with ``vekgram[fast]``, or SwiftCrypto with
-``vekgram[swift]``. One of the two is required — there is no pure-Python fallback to fall
-back to.
+AES-IGE and AES-CTR run in `WarpCrypto <https://github.com/rjriajul/WarpCrypto>`_
+(``warpcrypto``), a Rust extension that is a core dependency of vekgram and always
+installed — there is no pure-Python fallback to fall back to.
 
 Small payloads are encrypted **on the event loop**, not in the crypto thread pool. A 64-byte
 control packet costs 1.3 µs to pack and a thread hand-off costs about 110 µs — 85 times the
