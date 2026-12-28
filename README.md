@@ -42,7 +42,7 @@ app.run()
 - **Type-hinted** — Every type and method is annotated for excellent editor support.
 - **Fast** — Boosted by [WarpCrypto](https://github.com/rjriajul/WarpCrypto) (`warpcrypto`), a high-performance cryptography library written in Rust and installed as a core dependency of vekgram.
 - **Powerful** — Full access to Telegram's API for any official client action and more.
-- **Tuned for bots that move files** — priority download queue (small files jump ahead), split upload/download concurrency budgets, staggered flood-wait retries, slower keepalives on media sessions, and a default rate limiter for bots. All tunable via `VEKGRAM_*` environment variables (see [performance docs](https://vekgram.com/features/performance/)).
+- **Tuned for bots that move files** — tiered download/upload pacing per account class (bot/premium/user), shared pacers with gentle flood backoff, exact server-asked flood sleeps, CDN downloads with hash verification, session rotation on errors, and a default rate limiter for bots. All tunable via `VEKGRAM_*` environment variables (see [performance docs](https://vekgram.com/features/performance/)).
 
 ### Example with Inline Keyboard
 
