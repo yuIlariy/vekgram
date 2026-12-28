@@ -53,7 +53,7 @@ class ReorderActiveUsernames:
             .. code-block:: python
 
                 # Reorder the active usernames of your own account
-                await app.reorder_active_usernames("me", ["wzgram", "wzgrambot"])
+                await app.reorder_active_usernames("me", ["vekgram", "vekgrambot"])
         """
         peer = await self.resolve_peer(chat_id)
 

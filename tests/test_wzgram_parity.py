@@ -138,3 +138,46 @@ async def test_load_session_of_an_existing_session_is_fast_and_offline(tmp_path)
 
     assert await app.storage.dc_id() == 2
     assert elapsed < 0.5, f"load_session took {elapsed:.3f}s (wzgram parity is ~5ms)"
+
+
+def test_every_save_file_call_site_matches_the_signature():
+    # regression: send_document used to pass priority= to a save_file that no
+    # longer accepts it - a TypeError on every document upload ("can't upload
+    # files"). Every save_file/get_file call site in the package must only use
+    # keyword arguments the wzgram-exact signatures declare.
+    import ast
+    from pathlib import Path
+
+    def params_of(fn):
+        return set(inspect.signature(fn).parameters) - {"self"}
+
+    targets = {"save_file": params_of(SaveFile.save_file),
+               "get_file": params_of(client_mod.Client.get_file)}
+
+    root = Path(pyrogram.__file__).resolve().parent
+    offenders = []
+    for path in sorted(root.rglob("*.py")):
+        if "raw" in path.parts or "__pycache__" in path.parts:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else (
+                func.id if isinstance(func, ast.Name) else None)
+            if name in targets:
+                for kw in node.keywords:
+                    if kw.arg is not None and kw.arg not in targets[name]:
+                        offenders.append(f"{path.name}:{node.lineno} {name}(... {kw.arg}=...)")
+
+    assert not offenders, f"call sites with kwargs outside the wzgram signatures: {offenders}"
+
+
+def test_send_document_matches_the_wzgram_shape():
+    # send_document is the renamer-bot upload path: it must not carry the
+    # removed priority queue parameter nor diverge into concurrent uploads
+    assert "priority" not in inspect.signature(client_mod.Client.send_document).parameters
+    src = inspect.getsource(client_mod.Client.send_document)
+    assert "priority" not in src
+    assert "asyncio.gather" not in src  # wzgram uploads thumb then file sequentially

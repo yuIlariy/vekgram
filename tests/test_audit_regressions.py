@@ -5485,7 +5485,7 @@ async def test_a_grouped_document_is_forced_to_stay_a_file():
     assert [m.force_file for m in uploads] == [True, False]
 
 
-async def test_send_media_group_uploads_album_items_concurrently_and_in_order():
+async def test_send_media_group_uploads_album_items_sequentially_and_in_order():
     client = _Client()
     state = {"inflight": 0, "peak": 0}
 
@@ -5530,14 +5530,16 @@ async def test_send_media_group_uploads_album_items_concurrently_and_in_order():
 
     multi = next(q for q in client.sent if isinstance(q, raw.functions.messages.SendMultiMedia))
     assert [m.media.id.id for m in multi.multi_media] == [1, 2, 3, 4], (
-        "gather must keep the album order in SendMultiMedia"
+        "sequential uploads must keep the album order in SendMultiMedia"
     )
-    assert state["peak"] > 1, (
-        f"peak concurrent save_file was {state['peak']}; album uploads should overlap"
+    assert state["peak"] == 1, (
+        f"peak concurrent save_file was {state['peak']}; the exact transfer shape "
+        "uploads album items one after another (each still bounded by the "
+        "shared save_file semaphore and pacer)"
     )
 
 
-async def test_send_paid_media_uploads_items_concurrently_and_in_order():
+async def test_send_paid_media_uploads_items_sequentially_and_in_order():
     from pyrogram.methods.messages.send_paid_media import SendPaidMedia
 
     class _PaidClient(SendPaidMedia):
@@ -5602,10 +5604,11 @@ async def test_send_paid_media_uploads_items_concurrently_and_in_order():
 
     send = next(q for q in client.sent if isinstance(q, raw.functions.messages.SendMedia))
     assert [m.id.id for m in send.media.extended_media] == [1, 2, 3, 4], (
-        "gather must keep the paid-media order in SendMedia"
+        "sequential uploads must keep the paid-media order in SendMedia"
     )
-    assert state["peak"] > 1, (
-        f"peak concurrent save_file was {state['peak']}; paid-media uploads should overlap"
+    assert state["peak"] == 1, (
+        f"peak concurrent save_file was {state['peak']}; the exact transfer shape "
+        "uploads paid-media items one after another"
     )
 
 

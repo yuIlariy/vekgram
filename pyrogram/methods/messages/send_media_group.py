@@ -16,7 +16,6 @@
 #  You should have received a copy of the GNU Lesser General Public License
 #  along with Pyrogram.  If not, see <http://www.gnu.org/licenses/>.
 
-import asyncio
 import io
 import logging
 import os
@@ -192,7 +191,7 @@ class SendMediaGroup:
 
         multi_media = []
 
-        async def _build_input_media(i):
+        for i in media:
             if isinstance(i, (types.InputMediaPhoto, types.InputMediaVideo, types.InputMediaDocument)):
                 # write() uploads only a file object or an existing file and reads
                 # anything else as a URL or a file id. An album always uploaded what
@@ -353,24 +352,13 @@ class SendMediaGroup:
                     video_timestamp=media.video_timestamp
                 )
 
-            return raw.types.InputSingleMedia(
-                media=media,
-                random_id=self.rnd_id(),
-                **await utils.parse_text_entities(self, i.caption, i.parse_mode, i.caption_entities)
+            multi_media.append(
+                raw.types.InputSingleMedia(
+                    media=media,
+                    random_id=self.rnd_id(),
+                    **await utils.parse_text_entities(self, i.caption, i.parse_mode, i.caption_entities)
+                )
             )
-
-        # Upload the album's files concurrently: each save_file is still bounded
-        # by save_file_semaphore and the shared pacer, so this only overlaps the
-        # per-file round trips instead of running them one after another.
-        tasks = [asyncio.ensure_future(_build_input_media(i)) for i in media]
-
-        try:
-            multi_media = await asyncio.gather(*tasks)
-        except BaseException:
-            for t in tasks:
-                t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
 
         r = await self.invoke(
             raw.functions.messages.SendMultiMedia(
