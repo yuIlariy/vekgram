@@ -11,7 +11,6 @@
 #     refuses the old one (-404 x KEY_REJECTIONS), instead of looping forever.
 
 import asyncio
-import math
 import time as _time
 from io import BytesIO
 
@@ -73,33 +72,32 @@ async def test_ping_fires_while_the_link_is_busy_and_carries_a_safe_delay(monkey
         await asyncio.wait_for(s.stop(), timeout=5)
 
     for p in pings:
-        # the delay must cover the longest possible gap between pings
-        # (interval x 1.2 jitter) and keep the classic 25 s floor
-        assert p.disconnect_delay == max(Session.WAIT_TIMEOUT + 10, math.ceil(0.01 * 1.25))
-        assert p.disconnect_delay > 1.2 * Session.PING_INTERVAL
+        # the delay is the classic 25 s (WAIT_TIMEOUT + 10): far above any
+        # ping cadence, so the server's disconnect timer can never fire on a
+        # live connection (its only reset is a new ping_delay_disconnect)
+        assert p.disconnect_delay == Session.WAIT_TIMEOUT + 10
+        assert p.disconnect_delay > 4 * Session.PING_INTERVAL
 
 
-async def test_ping_disconnect_delay_scales_with_the_interval(monkeypatch):
+async def test_ping_disconnect_delay_is_the_stable_25_seconds(monkeypatch):
     from tests.test_xmas_camouflage import _clock
 
     clock = _clock(monkeypatch)
     s, _ = salt_session(monkeypatch, clock)
 
-    # the official doc's example: 60 s pings -> 75 s disconnect_delay
-    monkeypatch.setattr(Session, "PING_INTERVAL", 60.0)
-    assert s.ping_disconnect_delay == 75
+    # the delay is a constant WAIT_TIMEOUT + 10 (25 s) on every session type,
+    # always far above the default 5 s ping cadence - 20 s of slack even if
+    # pings run late, so the server never closes a live connection (the -404
+    # auth-key loop came from exactly that)
+    assert Session.PING_INTERVAL == 5
 
-    monkeypatch.setattr(Session, "PING_INTERVAL", 5.0)
-    assert s.ping_disconnect_delay == Session.WAIT_TIMEOUT + 10  # wzgram's 25 s floor
-
-    monkeypatch.setattr(Session, "MEDIA_PING_INTERVAL", 30)
-    s.is_media = True
-    assert s.ping_disconnect_delay == 38  # ceil(30 * 1.25) > 30 * 1.2 jitter
-    s.is_media = False
-
-    for interval in (0.01, 1, 12, 45, 90, 300):
+    for interval in (0.01, 1, 5, 12, 60):
         monkeypatch.setattr(Session, "PING_INTERVAL", float(interval))
-        assert s.ping_disconnect_delay > interval * 1.2
+        assert s.ping_disconnect_delay == Session.WAIT_TIMEOUT + 10
+
+    s.is_media = True
+    assert s.ping_disconnect_delay == Session.WAIT_TIMEOUT + 10
+    s.is_media = False
 
 
 async def test_keepalives_never_wait_in_a_container_batch(monkeypatch):

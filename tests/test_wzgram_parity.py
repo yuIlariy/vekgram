@@ -181,3 +181,75 @@ def test_send_document_matches_the_wzgram_shape():
     src = inspect.getsource(client_mod.Client.send_document)
     assert "priority" not in src
     assert "asyncio.gather" not in src  # wzgram uploads thumb then file sequentially
+
+
+def test_keepalive_cadence_matches_the_stable_engine_exactly():
+    # 5 s ping on every session type with disconnect_delay = WAIT_TIMEOUT + 10
+    # (25 s): 20 s of slack against the server's disconnect timer, which only
+    # resets on a new ping_delay_disconnect - so a live connection is never
+    # closed and its auth key never forgotten (the -404 auth-key loop)
+    assert Session.PING_INTERVAL == 5
+    assert not hasattr(Session, "MEDIA_PING_INTERVAL")
+    assert "WAIT_TIMEOUT + 10" in inspect.getsource(Session.ping_disconnect_delay.fget)
+    src = inspect.getsource(Session.ping_worker)
+    assert "self.PING_INTERVAL" in src
+    assert "random.uniform" not in src, "the ping cadence is exact, not jittered"
+
+
+async def test_invoke_rebuilds_a_refused_main_session_on_the_hot_path(monkeypatch):
+    # plain API calls (channels.GetChannels, updates.GetState, ...) go straight
+    # to self.session - the -404 recovery must fire there too, not only inside
+    # get_session; otherwise a refused main key loops on every invoke forever
+    import pyrogram.client as client_mod
+    from pyrogram.methods.advanced.invoke import Invoke
+    from tests.test_methods import FakeAuth, FakeSession, TerminateSessionsFakeClient
+
+    monkeypatch.setattr(client_mod, "Session", FakeSession)
+    monkeypatch.setattr(client_mod, "Auth", FakeAuth)
+
+    client = TerminateSessionsFakeClient()
+    client.loop = asyncio.get_running_loop()
+    client._recreate_main_session = client_mod.Client._recreate_main_session.__get__(client)
+    client.is_connected = True
+    client.no_updates = False
+    client.auto_no_updates = False
+    client.retries = 1
+    client.timeout = 30
+    client.sleep_threshold = 60
+
+    saved = {}
+
+    class Storage:
+        async def save(self):
+            pass
+
+        async def test_mode(self):
+            return False
+
+        async def dc_id(self):
+            return 1
+
+        async def server_address(self):
+            return "10.0.0.1"
+
+        async def port(self):
+            return 443
+
+        async def auth_key(self, value=object):
+            if value is not object:
+                saved["key"] = value
+                return None
+            return b"home-key"
+
+    client.storage = Storage()
+
+    old = client.session
+    old.auth_key_rejected = True  # the DC answered -404 three times in a row
+
+    await Invoke.invoke(client, raw.functions.help.GetConfig())
+    await asyncio.sleep(0.05)  # let the background stop() of the old session run
+
+    assert client.session is not old
+    assert client.session.auth_key == b"fresh-key"
+    assert saved.get("key") == b"fresh-key", "the new key must be persisted"
+    assert old.stopped

@@ -175,18 +175,17 @@ Run the reproducible synthetic sweep with
 ``uv run python -m tests.benchmarks.bench_transfer_workers``. It reports MiB/s, peak in-flight
 requests, acknowledged parts, and timeouts for both directions; it does not contact Telegram.
 
-Media and CDN pool sessions ping every ``VEKGRAM_MEDIA_PING_INTERVAL`` (30) seconds instead
-of the main session's ``VEKGRAM_PING_INTERVAL`` (60): a dozen pooled file connections do not
-need a per-minute keepalive each, and the main session pings at the official clients' idle
-cadence. The ping is sent on **every** cadence, busy link or not: the server only resets its
-disconnect timer on a new ``ping_delay_disconnect``, not on ordinary traffic
-(core.telegram.org/mtproto/service_messages), so the cadence always stays below the
-``disconnect_delay`` the client announces — ``max(25 s, 1.25 × interval)``, i.e. 75 s for the
-default 60 s ping (the official doc's own example), and keepalives never wait in a message
-container batch. The session handshake before ``is_started`` also bypasses batching, so session
-loading pays no batch-flush delay. Idle pooled media sessions are reaped after
-``VEKGRAM_MEDIA_SESSION_IDLE_TIMEOUT``. Dropped updates are counted on
-``dispatcher.dropped_updates``; the handler queue size is ``VEKGRAM_UPDATE_QUEUE`` (1024).
+Every session — main, media and CDN pools alike — pings every ``VEKGRAM_PING_INTERVAL``
+(default **5 s**) and announces ``disconnect_delay = WAIT_TIMEOUT + 10`` (25 s). The ping is
+sent on **every** cadence, busy link or not: the server only resets its disconnect timer on a new
+``ping_delay_disconnect``, not on ordinary traffic
+(core.telegram.org/mtproto/service_messages), so 20 s of slack guarantees the server never
+closes a live connection (a close is what makes the DC forget the auth key — the -404 loop).
+Keepalives never wait in a message container batch. The session handshake before
+``is_started`` also bypasses batching, so session loading pays no batch-flush delay. Idle pooled
+media sessions are reaped after ``VEKGRAM_MEDIA_SESSION_IDLE_TIMEOUT``. Dropped updates are
+counted on ``dispatcher.dropped_updates``; the handler queue size is ``VEKGRAM_UPDATE_QUEUE``
+(1024).
 
 Under a flood or an overloaded handler queue the *gates* stagger the retries and the logs stay
 readable: each flood gate (session, direct transfer, upload, CDN) and each update-queue overload
@@ -240,9 +239,6 @@ Environment knobs
     * - ``VEKGRAM_UPDATE_QUEUE``
       - 1024
       - updates queued for handlers; drops counted in ``dropped_updates``
-    * - ``VEKGRAM_MEDIA_PING_INTERVAL``
-      - 30
-      - keepalive interval on media/CDN sessions (main session: ``VEKGRAM_PING_INTERVAL``, 60 s)
     * - ``VEKGRAM_KEY_REJECTIONS``
       - 3
       - consecutive transport -404 refusals after which an auth key is declared dead and replaced
@@ -277,8 +273,8 @@ Environment knobs
       - 1
       - random padding on outgoing messages, so packet length carries no plaintext signal
     * - ``VEKGRAM_PING_INTERVAL``
-      - 60
-      - main-session keepalive seconds, sent on every cadence; the announced disconnect_delay scales to 1.25x this
+      - 5
+      - keepalive seconds on every session (main, media, CDN), sent on every cadence; the announced disconnect_delay is always 25 s (``WAIT_TIMEOUT + 10``)
     * - ``VEKGRAM_MAX_TRAFFIC_EXTENSIONS``
       - 4
       - how many times a result wait may extend while packets keep arriving
@@ -340,10 +336,11 @@ the wire, matching the shape of a human-driven official client:
   remain available for debugging.
 - **Random message padding** (``VEKGRAM_MSG_PADDING=1``): every outgoing message gets a random
   pad of up to 1 KiB (aligned), so the encrypted length no longer fingerprints the query.
-- **Human keepalive cadence** (``VEKGRAM_PING_INTERVAL=60``): one jittered ping per minute on
-  every session, busy link or not, with ``disconnect_delay`` scaled to stay above the cadence
-  so the server never closes an active connection — and a result wait extends while packets
-  keep arriving (``VEKGRAM_MAX_TRAFFIC_EXTENSIONS=4``), so a busy call is not mistaken for a dead one.
+- **Stable keepalive cadence** (``VEKGRAM_PING_INTERVAL=5``): a ping every 5 s on every
+  session, busy link or not, with a constant 25 s ``disconnect_delay`` — 20 s of slack, so the
+  server never closes an active connection and never forgets its auth key — and a result wait
+  extends while packets keep arriving (``VEKGRAM_MAX_TRAFFIC_EXTENSIONS=4``), so a busy call is
+  not mistaken for a dead one.
 - **One flood deadline per query** across all of the account's sessions on a DC: a FLOOD_WAIT
   on one connection is honored by every session for that query, instead of each session
   re-firing and stacking waits.
@@ -381,14 +378,14 @@ close and, from pooled sessions, a synchronized reconnect storm. From there the 
 restarts with exponential, jittered backoff (up to ``Session.MAX_RETRIES`` attempts), the
 clock is resynced from any ``msg_id`` notification, only resendable bad-message codes are
 resent, and a per-DC gate coordinates 5xx backoffs so one DC's hiccup never touches another.
-Keepalive pings run every ``VEKGRAM_PING_INTERVAL`` (60 s) on the main session (30 s on
-media/CDN pool sessions) with ±20 % drift, on every cadence even while the link is busy, and
-announce ``disconnect_delay = max(25 s, ceil(1.25 × interval))`` — the server closes a
-connection ``disconnect_delay`` seconds after the last ping unless a new one arrives, so the
-cadence must stay below the delay (60 s ping → 75 s delay, the official example). If a DC
-refuses an auth key (-404, ``VEKGRAM_KEY_REJECTIONS``=3 in a row), every cached session for
-that DC sharing the key is dropped — and the main session is rebuilt with a fresh, persisted
-auth key, so the client recovers on its own instead of looping until restart.
+Keepalive pings run every ``VEKGRAM_PING_INTERVAL`` (5 s) on every session — main, media and
+CDN pools alike — on every cadence even while the link is busy, and announce a constant
+``disconnect_delay = WAIT_TIMEOUT + 10`` (25 s) — the server closes a connection
+``disconnect_delay`` seconds after the last ping unless a new one arrives, so the 5 s cadence
+has 20 s of slack and a live connection is never closed. If a DC refuses an auth key
+(-404, ``VEKGRAM_KEY_REJECTIONS``=3 in a row), every cached session for that DC sharing the
+key is dropped — and the main session is rebuilt with a fresh, persisted auth key **on the
+invoke path itself**, so the client recovers on its own instead of looping until restart.
 
 Parallel transfers and busy datacentres
 ---------------------------------------

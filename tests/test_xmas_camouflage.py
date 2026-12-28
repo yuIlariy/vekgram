@@ -151,10 +151,13 @@ def _clock(monkeypatch):
     return state
 
 
-def test_default_ping_interval_matches_official_clients():
-    # TDLib's default PingInterval is 60 s; a 5 s metronome is a bot fingerprint.
-    # Checked in a subprocess: the const is read at import time, and reloading the
-    # module in-process would replace the Session class the other tests patch.
+def test_default_ping_interval_is_the_stable_five_seconds():
+    # 5 s ping with a 25 s disconnect_delay: 20 s of slack, so the server's
+    # disconnect timer (reset only by a new ping) can never close a live
+    # connection - that close-then-forget is what produced the -404 auth-key
+    # loops. VEKGRAM_PING_INTERVAL overrides. Checked in a subprocess: the
+    # const is read at import time, and reloading the module in-process would
+    # replace the Session class the other tests patch.
     import subprocess
     import sys
 
@@ -164,7 +167,7 @@ def test_default_ping_interval_matches_official_clients():
         capture_output=True, text=True, env=env,
     )
     assert out.returncode == 0, out.stderr
-    assert out.stdout.strip() == "60.0"
+    assert out.stdout.strip() == "5.0"
 
     env["VEKGRAM_PING_INTERVAL"] = "12"
     out = subprocess.run(
@@ -201,30 +204,29 @@ async def test_ping_fires_on_cadence_even_while_the_link_is_busy(monkeypatch):
         await asyncio.wait_for(s.stop(), timeout=5)
 
 
-async def test_ping_disconnect_delay_covers_the_jittered_cadence(monkeypatch):
-    # core.telegram.org/mtproto/service_messages: ping every 60 s ->
-    # disconnect_delay 75 s. The delay must exceed the longest possible gap
-    # between pings (interval x 1.2 jitter) and keep the classic 25 s floor.
-    import math
-
+async def test_ping_disconnect_delay_is_always_the_safe_25_seconds(monkeypatch):
+    # core.telegram.org/mtproto/service_messages: the server closes the
+    # connection disconnect_delay seconds after the last ping_delay_disconnect
+    # unless a new ping arrives. The delay is a constant WAIT_TIMEOUT + 10
+    # (25 s) on every session type - always far above the ping cadence, so a
+    # late ping can never trip the server's disconnect timer on a live connection.
     clock = _clock(monkeypatch)
     s, _ = salt_session(monkeypatch, clock)
 
-    for interval in (0.01, 5, 12, 30, 60, 120):
-        monkeypatch.setattr(Session, "PING_INTERVAL", float(interval))
-        monkeypatch.setattr(Session, "MEDIA_PING_INTERVAL", float(interval))
-        delay = s.ping_disconnect_delay
-        assert delay == max(Session.WAIT_TIMEOUT + 10, math.ceil(interval * 1.25))
-        assert delay > interval * 1.2, "delay must cover the jittered cadence"
+    # default cadence: 5 s ping, 25 s delay - 20 s of slack
+    assert Session.PING_INTERVAL == 5
+    assert s.ping_disconnect_delay == Session.WAIT_TIMEOUT + 10 == 25
+    assert s.ping_disconnect_delay > 4 * Session.PING_INTERVAL
 
-    # default cadence: 60 s ping -> 75 s delay (the official doc's example)
-    monkeypatch.setattr(Session, "PING_INTERVAL", 60.0)
-    assert s.ping_disconnect_delay == 75
-    # media sessions use their own interval
-    monkeypatch.setattr(Session, "MEDIA_PING_INTERVAL", 30)
+    for interval in (0.01, 5, 12, 60):
+        monkeypatch.setattr(Session, "PING_INTERVAL", float(interval))
+        assert s.ping_disconnect_delay == Session.WAIT_TIMEOUT + 10 == 25
+
+    # media/CDN sessions share the same cadence and delay as the main session
     s.is_media = True
-    assert s.ping_disconnect_delay == 38  # ceil(30 * 1.25), above the 25 s floor
-    s.is_media = False
+    assert s.ping_disconnect_delay == 25
+    s.is_cdn = True
+    assert s.ping_disconnect_delay == 25
 
 
 async def test_ping_fires_when_the_link_has_been_quiet(monkeypatch):
