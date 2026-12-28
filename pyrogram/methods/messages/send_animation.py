@@ -16,7 +16,6 @@
 #  You should have received a copy of the GNU Lesser General Public License
 #  along with Pyrogram.  If not, see <http://www.gnu.org/licenses/>.
 
-import asyncio
 import os
 import re
 from datetime import datetime
@@ -296,10 +295,8 @@ class SendAnimation:
         try:
             if isinstance(animation, str):
                 if os.path.isfile(animation):
-                    thumb, file = await asyncio.gather(
-                        self.save_file(thumb),
-                        self.save_file(animation, progress=progress, progress_args=progress_args),
-                    )
+                    thumb = await self.save_file(thumb)
+                    file = await self.save_file(animation, progress=progress, progress_args=progress_args)
                     media = raw.types.InputMediaUploadedDocument(
                         mime_type=self.guess_mime_type(animation) or "video/mp4",
                         file=file,
@@ -326,10 +323,8 @@ class SendAnimation:
                 else:
                     media = utils.get_input_media_from_file_id(animation, FileType.ANIMATION, ttl_seconds=ttl_seconds, has_spoiler=has_spoiler)
             else:
-                thumb, file = await asyncio.gather(
-                    self.save_file(thumb),
-                    self.save_file(animation, progress=progress, progress_args=progress_args),
-                )
+                thumb = await self.save_file(thumb)
+                file = await self.save_file(animation, progress=progress, progress_args=progress_args)
                 media = raw.types.InputMediaUploadedDocument(
                     mime_type=self.guess_mime_type(
                         utils.get_file_name(animation, file_name=file_name, fallback="animation.mp4")

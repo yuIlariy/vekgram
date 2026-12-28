@@ -168,14 +168,10 @@ class EditInlineMedia:
             _vtimestamp = media.video_start_timestamp
 
             if is_uploaded_file:
-                thumb_file, media_file = await asyncio.gather(
-                    self.save_file(media.thumb),
-                    self.save_file(media.media),
-                )
                 media = raw.types.InputMediaUploadedDocument(
                     mime_type=(None if is_bytes_io else self.guess_mime_type(media.media)) or "video/mp4",
-                    thumb=thumb_file,
-                    file=media_file,
+                    thumb=await self.save_file(media.thumb),
+                    file=await self.save_file(media.media),
                     spoiler=media.has_spoiler,
                     video_cover=_vcover,
                     video_timestamp=_vtimestamp,
@@ -204,14 +200,10 @@ class EditInlineMedia:
                 )
         elif isinstance(media, types.InputMediaAudio):
             if is_uploaded_file:
-                thumb_file, media_file = await asyncio.gather(
-                    self.save_file(media.thumb),
-                    self.save_file(media.media),
-                )
                 media = raw.types.InputMediaUploadedDocument(
                     mime_type=(None if is_bytes_io else self.guess_mime_type(media.media)) or "audio/mpeg",
-                    thumb=thumb_file,
-                    file=media_file,
+                    thumb=await self.save_file(media.thumb),
+                    file=await self.save_file(media.media),
                     attributes=[
                                    raw.types.DocumentAttributeAudio(
                                        duration=media.duration,
@@ -228,14 +220,10 @@ class EditInlineMedia:
                 media = utils.get_input_media_from_file_id(media.media, FileType.AUDIO)
         elif isinstance(media, types.InputMediaAnimation):
             if is_uploaded_file:
-                thumb_file, media_file = await asyncio.gather(
-                    self.save_file(media.thumb),
-                    self.save_file(media.media),
-                )
                 media = raw.types.InputMediaUploadedDocument(
                     mime_type=(None if is_bytes_io else self.guess_mime_type(media.media)) or "video/mp4",
-                    thumb=thumb_file,
-                    file=media_file,
+                    thumb=await self.save_file(media.thumb),
+                    file=await self.save_file(media.media),
                     spoiler=media.has_spoiler,
                     attributes=[
                                    raw.types.DocumentAttributeVideo(
@@ -257,14 +245,10 @@ class EditInlineMedia:
                 media = utils.get_input_media_from_file_id(media.media, FileType.ANIMATION, has_spoiler=has_spoiler)
         elif isinstance(media, types.InputMediaDocument):
             if is_uploaded_file:
-                thumb_file, media_file = await asyncio.gather(
-                    self.save_file(media.thumb),
-                    self.save_file(media.media),
-                )
                 media = raw.types.InputMediaUploadedDocument(
                     mime_type=(None if is_bytes_io else self.guess_mime_type(media.media)) or "application/zip",
-                    thumb=thumb_file,
-                    file=media_file,
+                    thumb=await self.save_file(media.thumb),
+                    file=await self.save_file(media.media),
                     attributes=filename_attribute,
                     force_file=True
                 )
