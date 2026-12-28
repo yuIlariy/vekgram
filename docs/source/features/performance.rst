@@ -209,8 +209,12 @@ process. Progress callbacks remain the way to measure an individual file's live 
 Media and CDN pool sessions ping every ``VEKGRAM_MEDIA_PING_INTERVAL`` (30) seconds instead
 of the main session's ``VEKGRAM_PING_INTERVAL`` (60): a dozen pooled file connections do not
 need a per-minute keepalive each, and the main session pings at the official clients' idle
-cadence — a ping is skipped entirely whenever traffic arrived within the interval, because a
-busy link is alive by definition. CDN sessions are pooled per datacenter and reused across downloads
+cadence. The ping is sent on **every** cadence, busy link or not: the server only resets its
+disconnect timer on a new ``ping_delay_disconnect``, not on ordinary traffic
+(core.telegram.org/mtproto/service_messages), so the cadence always stays below the
+``disconnect_delay`` the client announces — ``max(25 s, 1.25 × interval)``, i.e. 75 s for the
+default 60 s ping (the official doc's own example), and keepalives never wait in a message
+container batch. CDN sessions are pooled per datacenter and reused across downloads
 (each one costs a full auth-key handshake), and idle ones are reaped after
 ``VEKGRAM_MEDIA_SESSION_IDLE_TIMEOUT``. Dropped updates are counted on
 ``dispatcher.dropped_updates``; the handler queue size is ``VEKGRAM_UPDATE_QUEUE`` (1024).
@@ -282,6 +286,9 @@ Environment knobs
     * - ``VEKGRAM_MEDIA_PING_INTERVAL``
       - 30
       - keepalive interval on media/CDN sessions (main session: ``VEKGRAM_PING_INTERVAL``, 60 s)
+    * - ``VEKGRAM_KEY_REJECTIONS``
+      - 3
+      - consecutive transport -404 refusals after which an auth key is declared dead and replaced
     * - ``VEKGRAM_INLINE_CRYPTO_MAX``
       - 32768
       - bytes encrypted on the event loop
@@ -317,7 +324,7 @@ Environment knobs
       - random padding on outgoing messages, so packet length carries no plaintext signal
     * - ``VEKGRAM_PING_INTERVAL``
       - 60
-      - main-session keepalive seconds (skipped while the link is busy)
+      - main-session keepalive seconds, sent on every cadence; the announced disconnect_delay scales to 1.25x this
     * - ``VEKGRAM_MAX_TRAFFIC_EXTENSIONS``
       - 4
       - how many times a result wait may extend while packets keep arriving
@@ -414,9 +421,10 @@ the wire, matching the shape of a human-driven official client:
   remain available for debugging.
 - **Random message padding** (``VEKGRAM_MSG_PADDING=1``): every outgoing message gets a random
   pad of up to 1 KiB (aligned), so the encrypted length no longer fingerprints the query.
-- **Human keepalive cadence** (``VEKGRAM_PING_INTERVAL=60``): one ping per minute when idle,
-  none while traffic flows — and a result wait extends while packets keep arriving
-  (``VEKGRAM_MAX_TRAFFIC_EXTENSIONS=4``), so a busy call is not mistaken for a dead one.
+- **Human keepalive cadence** (``VEKGRAM_PING_INTERVAL=60``): one jittered ping per minute on
+  every session, busy link or not, with ``disconnect_delay`` scaled to stay above the cadence
+  so the server never closes an active connection — and a result wait extends while packets
+  keep arriving (``VEKGRAM_MAX_TRAFFIC_EXTENSIONS=4``), so a busy call is not mistaken for a dead one.
 - **One flood deadline per query** across all of the account's sessions on a DC: a FLOOD_WAIT
   on one connection is honored by every session for that query, instead of each session
   re-firing and stacking waits.
@@ -466,8 +474,13 @@ restarts with exponential, jittered backoff (up to ``Session.MAX_RETRIES`` attem
 clock is resynced from any ``msg_id`` notification, only resendable bad-message codes are
 resent, and a per-DC gate coordinates 5xx backoffs so one DC's hiccup never touches another.
 Keepalive pings run every ``VEKGRAM_PING_INTERVAL`` (60 s) on the main session (30 s on
-media/CDN pool sessions) with ±20 % drift, and are skipped while the link is busy, so idle
-connections stay alive without ticking like a metronome.
+media/CDN pool sessions) with ±20 % drift, on every cadence even while the link is busy, and
+announce ``disconnect_delay = max(25 s, ceil(1.25 × interval))`` — the server closes a
+connection ``disconnect_delay`` seconds after the last ping unless a new one arrives, so the
+cadence must stay below the delay (60 s ping → 75 s delay, the official example). If a DC
+refuses an auth key (-404, ``VEKGRAM_KEY_REJECTIONS``=3 in a row), every cached session for
+that DC sharing the key is dropped — and the main session is rebuilt with a fresh, persisted
+auth key, so the client recovers on its own instead of looping until restart.
 
 Parallel transfers and busy datacentres
 ---------------------------------------
