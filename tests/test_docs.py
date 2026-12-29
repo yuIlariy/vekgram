@@ -456,3 +456,71 @@ def test_every_static_file_referenced_by_the_docs_exists():
         assert (static / rel).exists(), (
             f"docs reference /_static/{rel} but docs/source/_static/{rel} does not exist"
         )
+
+
+def test_robots_txt_allows_every_crawler_and_points_to_the_sitemap():
+    """robots.txt must allow all crawlers (search engines + AI agents) and
+    declare the sitemap, and conf.py must ship robots.txt to the site root —
+    otherwise vekgram.com is invisible to Google and AI agents."""
+
+    docs = ROOT / "docs" / "source"
+    robots = (docs / "robots.txt").read_text(encoding="utf-8")
+
+    assert "User-agent: *" in robots
+    assert "Allow: /" in robots
+    assert not re.search(r"^Disallow", robots, re.M), "robots.txt must not disallow anything"
+    assert "Sitemap: https://vekgram.com/sitemap.xml" in robots
+    for crawler in ("GPTBot", "ClaudeBot", "PerplexityBot", "Google-Extended"):
+        assert f"User-agent: {crawler}" in robots
+
+    conf = (docs / "conf.py").read_text(encoding="utf-8")
+    assert 'html_extra_path = ["robots.txt"]' in conf, "robots.txt must be copied to the site root"
+    assert 'app.connect("build-finished", _write_sitemap_on_build_finished)' in conf, (
+        "conf.py must generate sitemap.xml on every docs build"
+    )
+
+
+def test_sitemap_is_generated_from_the_built_pages(tmp_path):
+    """The conf.py sitemap writer must list every built page exactly once,
+    map directory pages to their directory URL, skip private ``_`` dirs,
+    and emit a valid sitemap-0.9 document."""
+
+    import importlib.util
+    import xml.etree.ElementTree as ET
+
+    conf_path = ROOT / "docs" / "source" / "conf.py"
+    spec = importlib.util.spec_from_file_location("vekgram_docs_conf", conf_path)
+    conf = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(conf)
+
+    # a fake built site
+    (tmp_path / "index.html").write_text("<html></html>", encoding="utf-8")
+    (tmp_path / "guide").mkdir()
+    (tmp_path / "guide" / "index.html").write_text("<html></html>", encoding="utf-8")
+    (tmp_path / "api" / "client").mkdir(parents=True)
+    (tmp_path / "api" / "client" / "index.html").write_text("<html></html>", encoding="utf-8")
+    (tmp_path / "search.html").write_text("<html></html>", encoding="utf-8")
+    (tmp_path / "_static").mkdir()
+    (tmp_path / "_static" / "logo.png").write_text("x", encoding="utf-8")
+    (tmp_path / "_static" / "index.html").write_text("<html></html>", encoding="utf-8")
+
+    count = conf.write_sitemap(tmp_path, "https://vekgram.com/")
+    assert count == 4
+
+    sitemap = tmp_path / "sitemap.xml"
+    assert sitemap.exists()
+    ns = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
+    root = ET.parse(sitemap).getroot()
+    assert root.tag == f"{ns}urlset"
+    urls = root.findall(f"{ns}url")
+    locs = [u.find(f"{ns}loc").text for u in urls]
+    assert locs == sorted(locs), "sitemap URLs must be emitted in deterministic order"
+    assert set(locs) == {
+        "https://vekgram.com/",
+        "https://vekgram.com/guide/",
+        "https://vekgram.com/api/client/",
+        "https://vekgram.com/search.html",
+    }
+    assert all("/_" not in loc for loc in locs), "private _static/_sources dirs must be skipped"
+    for u in urls:
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", u.find(f"{ns}lastmod").text), "W3C lastmod date required"

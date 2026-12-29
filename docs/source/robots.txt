@@ -1,6 +1,8 @@
 # vekgram.com is public documentation: every crawler is welcome, including
 # search engines (Google, Bing, ...) and AI agents (GPTBot, ClaudeBot,
 # PerplexityBot, ...). Nothing on this site is disallowed.
+Sitemap: https://vekgram.com/sitemap.xml
+
 User-agent: *
 Allow: /
 
