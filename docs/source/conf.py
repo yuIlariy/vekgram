@@ -45,6 +45,8 @@ html_baseurl = "https://vekgram.com/"
 html_logo = "../../assets/svg/vekgram-icon.svg"
 html_favicon = "../../assets/favicon.svg"
 html_static_path = ["_static"]
+# copied to the site root, so https://vekgram.com/robots.txt serves it
+html_extra_path = ["robots.txt"]
 html_css_files = [
     "css/custom.css",
 ]

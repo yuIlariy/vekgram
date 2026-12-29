@@ -1,0 +1,15 @@
+# vekgram.com is public documentation: every crawler is welcome, including
+# search engines (Google, Bing, ...) and AI agents (GPTBot, ClaudeBot,
+# PerplexityBot, ...). Nothing on this site is disallowed.
+User-agent: *
+Allow: /
+
+# AI/LLM crawlers, listed explicitly for clarity — the rule above already allows them
+User-agent: GPTBot
+Allow: /
+User-agent: ClaudeBot
+Allow: /
+User-agent: PerplexityBot
+Allow: /
+User-agent: Google-Extended
+Allow: /
