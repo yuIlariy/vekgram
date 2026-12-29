@@ -34,6 +34,36 @@ except ImportError:
 
 log = logging.getLogger(__name__)
 
+_INT64_MIN = -(2 ** 63)
+_INT64_MAX = 2 ** 63 - 1
+
+
+def _clean_peer_row(row) -> Optional[Tuple[int, Optional[int], str, Optional[str]]]:
+    """Coerce a peer row to the exact column types, or None when malformed.
+
+    One malformed row must not fail the whole executemany: on Python <= 3.11 an
+    unsupported bind type raises InterfaceError ("bad parameter or other API
+    misuse") and an out-of-range int raises OverflowError - either would abort
+    the batch and spam the invoke path with "Failed to fetch peers" errors.
+    """
+    try:
+        peer_id, access_hash, peer_type, phone_number = row
+    except (TypeError, ValueError):
+        return None
+
+    if not isinstance(peer_id, int) or not _INT64_MIN <= peer_id <= _INT64_MAX:
+        return None
+    if access_hash is not None and (
+        not isinstance(access_hash, int) or not _INT64_MIN <= access_hash <= _INT64_MAX
+    ):
+        return None
+    if not isinstance(peer_type, str):
+        return None
+    if phone_number is not None and not isinstance(phone_number, str):
+        return None
+
+    return peer_id, access_hash, peer_type, phone_number
+
 
 SCHEMA = """
 CREATE TABLE sessions
@@ -377,7 +407,14 @@ class SQLiteStorage(Storage):
         if not peers or self.conn is None:
             return
 
-        fresh = [p for p in peers if not self._peer_cache.matches(*p)]
+        fresh = []
+        for p in peers:
+            row = _clean_peer_row(p)
+            if row is None:
+                log.warning("Skipping malformed peer row: %r", (p,))
+                continue
+            if not self._peer_cache.matches(*row):
+                fresh.append(row)
 
         if not fresh:
             return
