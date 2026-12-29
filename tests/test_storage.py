@@ -2027,3 +2027,32 @@ class TestFileStorageVacuum:
 
     async def test_vacuum_can_be_turned_off(self, tmp_path, monkeypatch):
         assert "VACUUM" not in await self.statements(tmp_path, monkeypatch, do_vacuum=False)
+
+
+async def test_update_peers_skips_malformed_rows_instead_of_failing_the_batch(tmp_path, caplog):
+    # regression: one row with a non-bindable value (dict/list/huge int/wrong
+    # arity) made executemany raise - InterfaceError "bad parameter or other API
+    # misuse" on Python <= 3.11, ProgrammingError on 3.12+ - aborting the whole
+    # batch and spamming the invoke path with "Failed to fetch peers" errors
+    import logging
+
+    from pyrogram.storage.sqlite_storage import SQLiteStorage
+
+    storage = SQLiteStorage("peers", workdir=tmp_path)
+    await storage.open()
+
+    with caplog.at_level(logging.WARNING):
+        await storage.update_peers([
+            (1, 10, "user", "+1555"),          # valid
+            (2, {"not": "int"}, "user", None),  # unsupported bind type
+            (3, 2 ** 70, "user", None),         # out of int64 range
+            (4, 40, "channel"),                 # wrong arity
+            (5, 50, "channel", "x"),            # valid
+        ])
+
+    cur = await storage.conn.execute("SELECT id, access_hash, type, phone_number FROM peers ORDER BY id")
+    rows = await cur.fetchall()
+    await storage.close()
+
+    assert rows == [(1, 10, "user", "+1555"), (5, 50, "channel", "x")], rows
+    assert sum("Skipping malformed peer row" in r.getMessage() for r in caplog.records) == 3
