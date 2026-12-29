@@ -52,14 +52,14 @@ _TRANSPORTS = {
 def default_transport() -> Type[TCP]:
     """The transport used for direct DC connections.
 
-    Official clients default to obfuscated2-wrapped padded intermediate -
-    core.telegram.org/mtproto/mtproto-transports: "clients should default to
-    the padded intermediate transport" - so wire bytes look random and packet
-    lengths carry no plaintext signal. That is vekgram's default too;
-    ``VEKGRAM_TRANSPORT`` picks another framing: ``abridged``, ``intermediate``,
-    ``padded``, ``full`` or any of the ``*_o`` obfuscated2 variants.
+    The default is ``abridged`` - the exact framing the stable reference
+    configuration uses on the wire by default, so vekgram puts byte-identical
+    framing on the wire out of the box. ``VEKGRAM_TRANSPORT`` opts into the
+    camouflage framings: ``padded_o`` (padded intermediate inside obfuscated2,
+    what official clients use), ``padded``, ``intermediate``(+``_o``),
+    ``abridged_o``, or ``full``.
     """
-    name = os.environ.get("VEKGRAM_TRANSPORT", "padded_o").strip().lower()
+    name = os.environ.get("VEKGRAM_TRANSPORT", "abridged").strip().lower()
 
     try:
         return _TRANSPORTS[name]

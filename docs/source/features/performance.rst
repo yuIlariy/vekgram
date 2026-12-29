@@ -267,11 +267,11 @@ Environment knobs
       - 1000
       - outstanding listeners, process-wide
     * - ``VEKGRAM_TRANSPORT``
-      - padded_o
-      - default TCP framing: abridged / intermediate / padded / full, each with an ``_o`` obfuscated2 variant (a proxy secret overrides this)
+      - abridged
+      - default TCP framing (the exact stable default); abridged / intermediate / padded / full, each with an ``_o`` obfuscated2 variant, are opt-in (a proxy secret overrides this)
     * - ``VEKGRAM_MSG_PADDING``
-      - 1
-      - random padding on outgoing messages, so packet length carries no plaintext signal
+      - 0
+      - opt-in random padding on outgoing messages, so packet length carries no plaintext signal
     * - ``VEKGRAM_PING_INTERVAL``
       - 5
       - keepalive seconds on every session (main, media, CDN), sent on every cadence; the announced disconnect_delay is always 25 s (``WAIT_TIMEOUT + 10``)
@@ -279,8 +279,8 @@ Environment knobs
       - 4
       - how many times a result wait may extend while packets keep arriving
     * - ``VEKGRAM_MSG_BATCH``
-      - 1
-      - batch small control messages into one msg_container (media/CDN sessions and big payloads bypass)
+      - 0
+      - opt-in: batch small control messages into one msg_container (media/CDN sessions and big payloads bypass)
     * - ``VEKGRAM_BATCH_MAX_BYTES`` / ``VEKGRAM_BATCH_MAX_MSGS``
       - 4096 / 16
       - batch size limits
@@ -327,16 +327,16 @@ without stampeding it — and without touching any other DC.
 Human-shaped wire behaviour
 ---------------------------
 
-Timing jitter hides *when* a bot talks; the defaults below also hide *what* it looks like on
-the wire, matching the shape of a human-driven official client:
+Timing jitter hides *when* a bot talks. By default vekgram puts the exact stable reference
+framing on the wire (``abridged`` transport, no extra padding, no batching); the knobs below
+opt into the human-client camouflage shape:
 
-- **Padded intermediate transport by default** (``VEKGRAM_TRANSPORT=padded_o``): every packet
-  is obfuscated2-wrapped and padded to a random multiple of 16 bytes, so neither content nor
-  length leaks — this is the framing official clients use. Plain ``abridged``/``intermediate``
-  remain available for debugging.
+- **Camouflage transport** (``VEKGRAM_TRANSPORT=padded_o``): every packet is
+  obfuscated2-wrapped and padded to a random multiple of 16 bytes, so neither content nor
+  length leaks — the framing official clients use. Plain ``abridged`` remains the default.
 - **Random message padding** (``VEKGRAM_MSG_PADDING=1``): every outgoing message gets a random
   pad of up to 1 KiB (aligned), so the encrypted length no longer fingerprints the query.
-- **Stable keepalive cadence** (``VEKGRAM_PING_INTERVAL=5``): a ping every 5 s on every
+- **Stable keepalive cadence** (``VEKGRAM_PING_INTERVAL=5``, default): a ping every 5 s on every
   session, busy link or not, with a constant 25 s ``disconnect_delay`` — 20 s of slack, so the
   server never closes an active connection and never forgets its auth key — and a result wait
   extends while packets keep arriving (``VEKGRAM_MAX_TRAFFIC_EXTENSIONS=4``), so a busy call is
@@ -346,8 +346,8 @@ the wire, matching the shape of a human-driven official client:
   re-firing and stacking waits.
 - **Coalesced identical queries**: the same small in-flight RPC on one session is answered once
   and shared (upload parts and large bodies are never coalesced).
-- **Batched control messages** (``VEKGRAM_MSG_BATCH=1``): small non-media RPCs within a random
-  5–30 ms window ride in one ``msg_container``, as real clients do; media/CDN sessions,
+- **Batched control messages** (``VEKGRAM_MSG_BATCH=1``, opt-in): small non-media RPCs within a
+  random 5–30 ms window ride in one ``msg_container``, as real clients do; media/CDN sessions,
   keepalives, the session handshake and large payloads always bypass the batch so ordering
   and liveness are preserved.
 

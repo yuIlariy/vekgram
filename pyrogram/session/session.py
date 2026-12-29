@@ -119,14 +119,17 @@ class Session:
     # timing out, while packets keep arriving (tdlib SessionConnection resets
     # liveness on ANY packet; tdesktop onReceivedSome) - at most this many times
     MAX_TRAFFIC_EXTENSIONS = int(os.environ.get("VEKGRAM_MAX_TRAFFIC_EXTENSIONS", 4))
-    # MTProto 2.0 pads every message with 12..1024 random bytes (official clients
-    # do, so packet lengths carry no plaintext signal); VEKGRAM_MSG_PADDING=0 keeps
-    # the backend's minimum-alignment padding instead
-    MSG_PADDING = env_flag("VEKGRAM_MSG_PADDING", True)
-    # Small control messages on non-media sessions are coalesced into one
+    # MTProto 2.0 allows padding every message with 12..1024 random bytes (official
+    # clients do, so packet lengths carry no plaintext signal). Off by default so
+    # the wire bytes are exactly the reference configuration's; VEKGRAM_MSG_PADDING=1
+    # enables the random padding (the backend's minimum-alignment padding stays otherwise)
+    MSG_PADDING = env_flag("VEKGRAM_MSG_PADDING", False)
+    # Small control messages on non-media sessions can be coalesced into one
     # msg_container flushed after a random 5-30 ms (tdesktop coalesces the same
-    # way); media/CDN sessions and big payloads bypass batching entirely.
-    MSG_BATCH = env_flag("VEKGRAM_MSG_BATCH", True)
+    # way); media/CDN sessions and big payloads bypass batching entirely. Off by
+    # default so the wire bytes are exactly the reference configuration's;
+    # VEKGRAM_MSG_BATCH=1 enables it
+    MSG_BATCH = env_flag("VEKGRAM_MSG_BATCH", False)
     BATCH_MAX_BYTES = int(os.environ.get("VEKGRAM_BATCH_MAX_BYTES", 4096))
     BATCH_MAX_MSGS = int(os.environ.get("VEKGRAM_BATCH_MAX_MSGS", 16))
     BATCH_FLUSH_MIN_MS = float(os.environ.get("VEKGRAM_BATCH_FLUSH_MIN_MS", 5))

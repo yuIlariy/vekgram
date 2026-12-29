@@ -15,6 +15,16 @@ from pyrogram.session import session as session_mod
 from pyrogram.session.session import Session
 
 
+@pytest.fixture(autouse=True)
+def restore_decrypt():
+    # tests.test_session.feed() patches unpack_message by direct assignment;
+    # without this fixture the patch leaks into later test files and makes
+    # "garbage" packets look decryptable
+    original = session_mod.warpcrypto.unpack_message
+    yield
+    session_mod.warpcrypto.unpack_message = original
+
+
 def _keys():
     auth_key = os.urandom(256)
     return auth_key, os.urandom(8), os.urandom(8)
