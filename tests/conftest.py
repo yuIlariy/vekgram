@@ -1,9 +1,5 @@
 import os
 
-# Xmas camouflage flags are ON in production; the suite opts in explicitly.
-# These are read at import time, so they must be set before pyrogram loads.
-os.environ.setdefault("VEKGRAM_MSG_BATCH", "0")
-
 import pytest
 
 from pyrogram.session.internals import MsgId

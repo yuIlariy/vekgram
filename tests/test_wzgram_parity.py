@@ -256,3 +256,27 @@ async def test_invoke_rebuilds_a_refused_main_session_on_the_hot_path(monkeypatc
     assert client.session.auth_key == b"fresh-key"
     assert saved.get("key") == b"fresh-key", "the new key must be persisted"
     assert old.stopped
+
+
+def test_wire_defaults_match_the_stable_reference_exactly():
+    # out of the box, vekgram puts byte-identical framing on the wire:
+    # abridged transport (no obfuscated2 wrapper), no random message padding,
+    # no container batching - the camouflage variants are opt-in via
+    # VEKGRAM_TRANSPORT / VEKGRAM_MSG_PADDING / VEKGRAM_MSG_BATCH.
+    # Checked in a subprocess: these are read at import time.
+    import os
+    import subprocess
+    import sys
+
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("VEKGRAM_TRANSPORT", "VEKGRAM_MSG_PADDING", "VEKGRAM_MSG_BATCH")}
+    out = subprocess.run(
+        [sys.executable, "-c",
+         "from pyrogram.connection.connection import default_transport;"
+         "from pyrogram.connection.transport import TCPAbridged;"
+         "from pyrogram.session.session import Session;"
+         "print(default_transport() is TCPAbridged, Session.MSG_PADDING, Session.MSG_BATCH)"],
+        capture_output=True, text=True, env=env,
+    )
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == "True False False", out.stdout
