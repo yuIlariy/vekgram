@@ -20,7 +20,6 @@ from typing import Optional
 
 import pyrogram
 from pyrogram import enums, raw, types, utils
-from pyrogram.errors import MessageIdsEmpty
 
 from ..object import Object
 
@@ -72,13 +71,9 @@ class SuggestedPostRefunded(Object):
             suggested_post_message_id = message.reply_to.reply_to_msg_id
 
             if client.fetch_replies:
-                try:
-                    suggested_post_message = await client.get_messages(
-                        chat_id=chat_id,
-                        message_ids=suggested_post_message_id
-                    )
-                except MessageIdsEmpty:
-                    pass
+                suggested_post_message = await utils.get_replied_message(
+                    client, chat_id, suggested_post_message_id
+                )
 
         if not message.reply_to:
             reason = enums.SuggestedPostRefundReason.POST_DELETED

@@ -24,6 +24,7 @@ import pytest
 from pyrogram import raw, types
 from pyrogram.file_id import FileId, FileType, ThumbnailSource
 from pyrogram.methods.messages.copy_media_group import CopyMediaGroup
+from pyrogram.parser import Parser
 from pyrogram.types import InputMediaLivePhoto
 from pyrogram.types.messages_and_media.sticker import Sticker
 
@@ -209,6 +210,19 @@ async def copy(client, **kwargs):
         await CopyMediaGroup.copy_media_group(client, chat_id="me", from_chat_id="src", message_id=1, **kwargs)
 
     return e.value.request.multi_media
+
+
+@pytest.mark.asyncio
+async def test_copy_media_group_does_not_read_a_plain_caption_as_markup():
+    message = video_message(1)
+    message.caption = "see __init__ and <b>tags</b>"
+    client = FakeClient([message])
+    client.parser = Parser(client)
+
+    copied = (await copy(client))[0]
+
+    assert copied.message == "see __init__ and <b>tags</b>"
+    assert not copied.entities
 
 
 @pytest.mark.asyncio
