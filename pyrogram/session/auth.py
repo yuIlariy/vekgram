@@ -18,7 +18,6 @@
 
 from typing import Optional
 import asyncio
-import functools
 import logging
 import time
 from hashlib import sha1
@@ -28,6 +27,7 @@ from os import urandom
 import pyrogram
 from pyrogram import raw
 from pyrogram.connection import transport_error
+from pyrogram.connection.connection import protocol_dc_id
 from pyrogram.crypto import aes, rsa, prime
 from pyrogram.errors import SecurityCheckMismatch
 from pyrogram.raw.core import TLObject, Long, Int
@@ -132,20 +132,19 @@ class Auth:
                 server_nonce = res_pq.server_nonce
                 new_nonce = int.from_bytes(urandom(32), "little", signed=True)
 
-                data = raw.types.PQInnerData(
+                data = raw.types.PQInnerDataDc(
                     pq=res_pq.pq,
                     p=p.to_bytes(4, "big"),
                     q=q.to_bytes(4, "big"),
                     nonce=nonce,
                     server_nonce=server_nonce,
                     new_nonce=new_nonce,
+                    # keys are never made on a media address, whose id would be negative
+                    dc=protocol_dc_id(self.dc_id, self.test_mode, media=False),
                 ).write()
 
-                sha = sha1(data).digest()
-                padding = urandom(- (len(data) + len(sha)) % 255)
-                data_with_hash = sha + data + padding
                 encrypted_data = await loop.run_in_executor(
-                    None, functools.partial(rsa.encrypt, data_with_hash, public_key_fingerprint)
+                    None, rsa.rsa_pad, data, public_key_fingerprint
                 )
 
                 log.debug("Done encrypt data with RSA")
@@ -277,6 +276,15 @@ class Auth:
                     server_nonce == server_dh_params.server_nonce,
                     "server_nonce == server_dh_params.server_nonce"
                 )
+                # the decrypted part of the 2nd message repeats both
+                SecurityCheckMismatch.check(
+                    nonce == server_dh_inner_data.nonce,
+                    "nonce == server_dh_inner_data.nonce"
+                )
+                SecurityCheckMismatch.check(
+                    server_nonce == server_dh_inner_data.server_nonce,
+                    "server_nonce == server_dh_inner_data.server_nonce"
+                )
                 # 3rd message
                 SecurityCheckMismatch.check(
                     nonce == set_client_dh_params_answer.nonce,
@@ -285,6 +293,14 @@ class Auth:
                 SecurityCheckMismatch.check(
                     server_nonce == set_client_dh_params_answer.server_nonce,
                     "server_nonce == set_client_dh_params_answer.server_nonce"
+                )
+                # Only a server that derived this very key can answer with this hash: 0x01 stands
+                # for dh_gen_ok and is followed by the auth_key_aux_hash
+                new_nonce_hash1 = sha1(new_nonce + b"\x01" + sha1(auth_key).digest()[:8]).digest()[-16:]
+                SecurityCheckMismatch.check(
+                    int.from_bytes(new_nonce_hash1, "little", signed=True)
+                    == set_client_dh_params_answer.new_nonce_hash1,
+                    "new_nonce_hash1 == set_client_dh_params_answer.new_nonce_hash1"
                 )
                 server_nonce = server_nonce.to_bytes(16, "little", signed=True)
                 log.debug("Nonce fields check: OK")
