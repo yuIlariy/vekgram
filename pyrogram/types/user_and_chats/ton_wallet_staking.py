@@ -48,6 +48,15 @@ class TonWalletStakingInfo(Object):
 
         round_close_date (:py:obj:`~datetime.datetime`, *optional*):
             Date when the current staking round closes.
+
+        daily_profit_amount (``int``, *optional*):
+            Estimated profit per day at the current rate, in the smallest units of the cryptocurrency.
+
+        monthly_profit_amount (``int``, *optional*):
+            Estimated profit per month at the current rate, in the smallest units of the cryptocurrency.
+
+        total_profit_amount (``int``, *optional*):
+            Everything earned from staking so far, in the smallest units of the cryptocurrency.
     """
 
     def __init__(
@@ -59,7 +68,10 @@ class TonWalletStakingInfo(Object):
         staked_amount: int,
         available_amount: int,
         pending_amount: int,
-        round_close_date: Optional[datetime] = None
+        round_close_date: Optional[datetime] = None,
+        daily_profit_amount: Optional[int] = None,
+        monthly_profit_amount: Optional[int] = None,
+        total_profit_amount: Optional[int] = None
     ):
         super().__init__()
 
@@ -70,6 +82,9 @@ class TonWalletStakingInfo(Object):
         self.available_amount = available_amount
         self.pending_amount = pending_amount
         self.round_close_date = round_close_date
+        self.daily_profit_amount = daily_profit_amount
+        self.monthly_profit_amount = monthly_profit_amount
+        self.total_profit_amount = total_profit_amount
 
     @staticmethod
     def _parse(info: "raw.types.wallet.StakingInfo") -> "TonWalletStakingInfo":
@@ -80,7 +95,10 @@ class TonWalletStakingInfo(Object):
             staked_amount=info.staked,
             available_amount=info.available,
             pending_amount=info.pending_ton,
-            round_close_date=utils.timestamp_to_datetime(info.round_closes_at)
+            round_close_date=utils.timestamp_to_datetime(info.round_closes_at),
+            daily_profit_amount=info.daily_profit,
+            monthly_profit_amount=info.monthly_profit,
+            total_profit_amount=info.earned_total
         )
 
 
