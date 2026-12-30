@@ -4522,6 +4522,114 @@ async def test_a_dropped_state_starts_over():
     assert client.written == [-1000000000001, (-1000000000001, 3, None, 8, 1)]
 
 
+async def test_a_channel_telegram_cannot_serve_waits_for_the_next_recovery():
+    from pyrogram import raw
+    from pyrogram.errors import PersistentTimestampOutdated
+
+    broken, healthy = -1000000000001, -1000000000002
+    client = _GapClient([(broken, 100, None, 1, 1), (healthy, 5, None, 2, 1), (0, 10, 50, 7, 1)], [])
+    asked = []
+
+    async def invoke(query, **kwargs):
+        asked.append(query.pts)
+
+        if query.pts == 100:
+            raise PersistentTimestampOutdated()
+
+        if isinstance(query, raw.functions.updates.GetDifference):
+            return raw.types.updates.DifferenceEmpty(date=8, seq=2)
+
+        return raw.types.updates.ChannelDifferenceEmpty(final=True, pts=6)
+
+    client.invoke = invoke
+
+    await client.recover_gaps()
+
+    assert asked == [10, 100, 5], "the common state goes first and every state is asked for once"
+    assert broken not in client.written, "the state is still good, so it must not be dropped"
+    assert not [state for state in client.written if isinstance(state, tuple) and state[0] == broken]
+
+
+async def test_a_recovery_cut_short_keeps_what_it_already_dispatched():
+    from pyrogram import raw
+    from pyrogram.errors import PersistentTimestampOutdated
+
+    client = _GapClient([(-1000000000001, 100, None, 7, 1)], [])
+    replies = [
+        raw.types.updates.ChannelDifference(
+            final=False, pts=200, new_messages=[_channel_message(1)], other_updates=[], chats=[], users=[]
+        ),
+        PersistentTimestampOutdated(),
+    ]
+
+    async def invoke(query, **kwargs):
+        reply = replies.pop(0)
+
+        if isinstance(reply, Exception):
+            raise reply
+
+        return reply
+
+    client.invoke = invoke
+
+    assert await client.recover_gaps() == (1, 0)
+    assert client.written == [(-1000000000001, 200, None, 7, 1)], (
+        "the next recovery must not hand the same message to the handlers again"
+    )
+
+
+class _CatchUpClient:
+    name = "catch_up"
+    _catch_up_after_new_session = pyrogram.Client._catch_up_after_new_session
+    _catch_up = pyrogram.Client._catch_up
+
+    def __init__(self, is_initialized=True, no_updates=False, skip_updates=False):
+        self.is_initialized = is_initialized
+        self.no_updates = no_updates
+        self.skip_updates = skip_updates
+        self._catching_up = False
+        self.calls = []
+
+    async def recover_gaps(self):
+        self.calls.append("recover")
+
+    async def invoke(self, query, **kwargs):
+        self.calls.append(type(query).__name__)
+
+
+@pytest.mark.parametrize("options, expected", [
+    ({}, ["recover", "GetState"]),
+    ({"skip_updates": True}, ["GetState"]),
+    ({"no_updates": True}, []),
+    ({"is_initialized": None}, []),
+])
+async def test_a_new_server_session_is_caught_up_with(options, expected):
+    client = _CatchUpClient(**options)
+
+    client._catch_up_after_new_session()
+    client._catch_up_after_new_session()
+    await _settle()
+
+    assert client.calls == expected
+    assert client._catching_up is False
+
+
+async def test_a_failed_catch_up_does_not_block_the_next_one():
+    client = _CatchUpClient()
+
+    async def recover_gaps():
+        client.calls.append("recover")
+        raise OSError("gone")
+
+    client.recover_gaps = recover_gaps
+
+    for _ in range(2):
+        client._catch_up_after_new_session()
+        await _settle()
+
+    assert client.calls == ["recover", "recover"]
+
+
 async def test_recover_gaps_called_by_hand_recovers_with_skip_updates_on():
     from pyrogram import raw
 

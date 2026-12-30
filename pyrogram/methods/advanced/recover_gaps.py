@@ -16,7 +16,6 @@
 #  You should have received a copy of the GNU Lesser General Public License
 #  along with Pyrogram.  If not, see <http://www.gnu.org/licenses/>.
 
-import asyncio
 import logging
 from typing import Iterable, Optional, Tuple, Union
 
@@ -30,8 +29,6 @@ log = logging.getLogger(__name__)
 
 
 class RecoverGaps:
-    MAX_STALE_TIMESTAMP_RETRIES = 3
-
     async def recover_gaps(
         self: "pyrogram.Client",
         ids: Optional[Union[int, Iterable[int]]] = None
@@ -71,13 +68,13 @@ class RecoverGaps:
 
         log.info("Started gaps recovering...")
 
-        for local_state in states:
+        # private chats and basic groups share one state: it goes first, so no channel delays it
+        for local_state in sorted(states, key=lambda state: state[0] < ZERO_CHANNEL_ID):
             id, local_pts, local_qts, local_date, local_seq = local_state
 
             if local_pts is None and (id != 0 or local_qts is None):
                 continue
 
-            stale_attempts = 0
             unusable = False
             failed = False
 
@@ -106,19 +103,15 @@ class RecoverGaps:
                 except (ChannelPrivate, ChannelInvalid, PeerIdInvalid):
                     unusable = True
                     break
-                except (PersistentTimestampOutdated, PersistentTimestampInvalid) as e:
-                    stale_attempts += 1
-
-                    if stale_attempts >= RecoverGaps.MAX_STALE_TIMESTAMP_RETRIES:
-                        log.info(
-                            "Dropping the stored state of %s: %s after %s attempts",
-                            id, e.ID, stale_attempts
-                        )
-                        unusable = True
-                        break
-
-                    await asyncio.sleep(stale_attempts)
-                    continue
+                except PersistentTimestampInvalid:
+                    log.info("Dropping the stored state of %s: the server does not accept its pts", id)
+                    unusable = True
+                    break
+                except PersistentTimestampOutdated:
+                    # trouble on Telegram's side that passes: the state stays good for the next recovery
+                    log.info("Telegram cannot serve the updates of %s right now, leaving them for later", id)
+                    failed = True
+                    break
                 except Exception:
                     # this runs inside dispatcher.start(): one peer that cannot be
                     # fetched must not stop every peer after it, nor the client
@@ -215,7 +208,7 @@ class RecoverGaps:
                 if (local_pts, local_qts) == request:
                     break
 
-            if failed:
+            if failed and (local_pts, local_qts) == tuple(local_state[1:3]):
                 continue
 
             if unusable:

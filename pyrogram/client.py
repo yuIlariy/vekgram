@@ -851,6 +851,7 @@ class Client(Methods):
         self._last_update_monotonic = time.monotonic()
         self._state_marks = {}
         self._recovering = set()
+        self._catching_up = False
         self._last_seq: Optional[int] = None
 
         self.media_pool_reaper_task = None
@@ -974,6 +975,34 @@ class Client(Methods):
             await self.invoke(raw.functions.updates.GetState())
         except Exception:
             log.exception("[%s] Could not resume updates on the new event loop", self.name)
+
+    def _catch_up_after_new_session(self) -> None:
+        """Recover what was missed when the server starts the main session over.
+
+        The server keeps undelivered updates for a session it remembers. Once it
+        announces a new one they are gone, and only a difference brings them back:
+        https://core.telegram.org/api/updates#recovering-gaps
+        The first session of a run is announced too, before the client is
+        initialized, and is left to the recovery done at start.
+        """
+        if not self.is_initialized or self.no_updates or self._catching_up:
+            return
+
+        self._catching_up = True
+        utils.run_in_background(self._catch_up())
+
+    async def _catch_up(self) -> None:
+        try:
+            # before any other request: an update that arrives meanwhile moves the
+            # stored state past the gap, and recovery starts from that state
+            if not self.skip_updates:
+                await self.recover_gaps()
+
+            await self.invoke(raw.functions.updates.GetState())
+        except Exception:
+            log.exception("[%s] Could not catch up after the server started a new session", self.name)
+        finally:
+            self._catching_up = False
 
     async def _recover_gaps_after_loop_change(self) -> None:
         try:
