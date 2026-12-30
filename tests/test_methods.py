@@ -2402,7 +2402,8 @@ async def test_ton_staking_is_read_and_prepared():
     prepared = raw.types.wallet.StakingPrepared(destination="UQpool", value=9, body=b"b")
     client = FakeClient([
         raw.types.wallet.StakingInfo(
-            apr=0.1, staked=5, available=4, pending_ton=1, round_closes_at=1700000000, deposits_closed=True
+            apr=0.1, staked=5, available=4, pending_ton=1, round_closes_at=1700000000, deposits_closed=True,
+            daily_profit=2, monthly_profit=60, earned_total=0
         ),
         prepared,
         prepared,
@@ -2417,6 +2418,7 @@ async def test_ton_staking_is_read_and_prepared():
     assert (info.is_halted, info.are_deposits_closed, info.annual_rate) == (False, True, 0.1)
     assert (info.staked_amount, info.available_amount, info.pending_amount) == (5, 4, 1)
     assert info.round_close_date == utils.timestamp_to_datetime(1700000000)
+    assert (info.daily_profit_amount, info.monthly_profit_amount, info.total_profit_amount) == (2, 60, 0)
     assert (stake.destination_address, stake.gram_amount, stake.body) == ("UQpool", 9, b"b")
     assert (client.sent[1].amount, client.sent[1].stake_all) == (2_000_000_000, False)
     assert (client.sent[2].amount, client.sent[2].stake_all) == (0, True)

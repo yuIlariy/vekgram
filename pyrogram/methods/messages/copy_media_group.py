@@ -22,7 +22,7 @@ from datetime import datetime
 from typing import Any, Union, List, Optional
 
 import pyrogram
-from pyrogram import types, utils, raw
+from pyrogram import enums, types, utils, raw
 from pyrogram.file_id import FileType
 
 
@@ -250,7 +250,7 @@ class CopyMediaGroup:
                 text, entities = (await self.parser.parse(captions if i == 0 else "")).values()
             elif message.caption and message.caption != "None":
                 text, entities = (await utils.parse_text_entities(
-                    self, message.caption, None, message.caption_entities
+                    self, message.caption, enums.ParseMode.DISABLED, message.caption_entities
                 )).values()
             else:
                 text, entities = "", None

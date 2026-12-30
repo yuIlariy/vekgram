@@ -40,7 +40,7 @@ from pyrogram.connection.proxy import client_proxy_address
 from pyrogram.crypto.executor import get_crypto_executor
 from pyrogram.errors import (
     RPCError, InternalServerError, AuthKeyDuplicated, FloodWait, FloodPremiumWait, ServiceUnavailable,
-    BadMsgNotification, SecurityCheckMismatch
+    BadMsgNotification, SecurityCheckMismatch, PersistentTimestampOutdated
 )
 from pyrogram.raw.all import layer
 from pyrogram.raw.core import TLObject, Message, MsgContainer, Int, FutureSalts
@@ -705,6 +705,10 @@ class Session:
 
             if isinstance(msg.body, raw.types.NewSessionCreated):
                 self._set_salt(msg.body.server_salt)
+
+                if self.client is not None and self is self.client.session:
+                    self.client._catch_up_after_new_session()
+
                 continue
 
             msg_id = None
@@ -1440,6 +1444,10 @@ class Session:
                 )
 
                 await asyncio.sleep(wait + flood_wait_jitter(amount))
+            except PersistentTimestampOutdated:
+                # A 500 about the state of one chat rather than the DC: the same pts gets the
+                # same answer for a while, and whoever recovers the chat has others to go through
+                raise
             except (OSError, RPCError, TimeoutError) as e:
                 if isinstance(e, RPCError) and not 500 <= (e.CODE or 0) < 600:
                     # not a server-side overload (and not a flood, those are

@@ -635,7 +635,7 @@ class Chat(Object):
         profile_color: Optional["types.ChatColor"] = None,
         business_away_message: Optional["types.BusinessMessage"] = None,
         business_greeting_message: Optional["types.BusinessMessage"] = None,
-        business_work_hours: Optional["types.BusinessMessage"] = None,
+        business_work_hours: Optional["types.BusinessWorkingHours"] = None,
         business_location: Optional["types.Location"] = None,
         business_intro: Optional["types.BusinessIntro"] = None,
         birthday: Optional["types.Birthday"] = None,

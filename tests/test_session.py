@@ -20,7 +20,9 @@ import pyrogram.session.session as session_mod
 from pyrogram import raw
 from pyrogram.connection import Connection
 from pyrogram.connection.transport import TCPAbridged
-from pyrogram.errors import AuthKeyUnregistered, BadRequest, FloodWait, RPCError, ServiceUnavailable
+from pyrogram.errors import (
+    AuthKeyUnregistered, BadRequest, FloodWait, PersistentTimestampOutdated, RPCError, ServiceUnavailable
+)
 from pyrogram.session.internals import msg_id as msg_id_mod, MsgId
 from pyrogram.session.session import Session, _serialize_file_part
 
@@ -845,6 +847,37 @@ def make_session():
     s = Session(MsgIdTimeOffsetDummyClient(), 2, b"\x00" * 256, False, crypto_executor=None)
     s.connection = FakeConn()
     return s
+
+
+async def test_an_outdated_timestamp_is_not_waited_out():
+    class Fails(FakeSession):
+        async def send(self, query, timeout):
+            self.sent += 1
+            raise PersistentTimestampOutdated()
+
+    session = Fails(fail_times=10)
+
+    with pytest.raises(PersistentTimestampOutdated):
+        await asyncio.wait_for(Session._invoke(session, FakeQuery(), 10, 1, 1), timeout=1)
+
+    assert session.sent == 1
+
+
+@pytest.mark.parametrize("is_main", [True, False])
+async def test_only_the_main_session_reports_a_new_server_session(clock, is_main):
+    s = make_session()
+    reports = []
+    s.client.session = s if is_main else None
+    s.client._catch_up_after_new_session = lambda: reports.append(1)
+
+    await feed(
+        s,
+        raw.types.NewSessionCreated(first_msg_id=1, unique_id=2, server_salt=3),
+        server_msg_id(clock["real"])
+    )
+
+    assert s.salt == 3
+    assert len(reports) == is_main
 
 
 async def test_clock_behind_does_not_kill_own_connection(clock):

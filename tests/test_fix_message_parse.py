@@ -22,6 +22,7 @@ import pytest
 
 import pyrogram
 from pyrogram import enums, raw, types, utils
+from pyrogram.errors import ChannelPrivate
 
 
 def make_client(fetch_replies: bool = True) -> pyrogram.Client:
@@ -84,6 +85,60 @@ async def test_parse_messages_skips_reply_header_without_message_id():
     parsed = await utils.parse_messages(client, messages, replies=1)
 
     assert parsed[0].reply_to_message is None
+    client.get_messages.assert_not_awaited()
+
+
+async def test_a_reply_in_an_unreadable_chat_does_not_cost_the_batch():
+    client = make_client()
+    readable = types.Message(id=4, client=client)
+
+    async def get_messages(chat_id, message_ids, replies):
+        if message_ids == 3:
+            raise ChannelPrivate()
+
+        return readable
+
+    client.get_messages = get_messages
+
+    def reply_to(message_id):
+        return raw.types.MessageReplyHeader(
+            reply_to_msg_id=message_id, reply_to_peer_id=raw.types.PeerChannel(channel_id=8)
+        )
+
+    parsed = await utils.parse_messages(client, raw.types.messages.Messages(
+        messages=[
+            raw_message(id=10, reply_to=reply_to(3)),
+            raw_message(id=11, reply_to=reply_to(4)),
+            raw_message(id=12),
+        ],
+        topics=[],
+        chats=[raw_channel(7), raw_channel(8)],
+        users=[]
+    ), replies=1)
+
+    assert [message.id for message in parsed] == [10, 11, 12]
+    assert [message.reply_to_message for message in parsed] == [None, readable, None]
+
+
+@pytest.mark.parametrize("parser, action", [
+    (types.SuggestedPostApproved, raw.types.MessageActionSuggestedPostApproval()),
+    (types.SuggestedPostApprovalFailed, raw.types.MessageActionSuggestedPostApproval(balance_too_low=True)),
+    (types.SuggestedPostDeclined, raw.types.MessageActionSuggestedPostApproval(rejected=True)),
+    (types.SuggestedPostPaid, raw.types.MessageActionSuggestedPostSuccess(
+        price=raw.types.StarsAmount(amount=1, nanos=0)
+    )),
+    (types.SuggestedPostRefunded, raw.types.MessageActionSuggestedPostRefund()),
+])
+async def test_a_suggested_post_reply_without_message_id_parses(parser, action):
+    client = make_client()
+
+    parsed = await parser._parse(client, raw.types.MessageService(
+        id=5, peer_id=raw.types.PeerChannel(channel_id=7), date=0, action=action,
+        reply_to=raw.types.MessageReplyHeader()
+    ))
+
+    assert parsed.suggested_post_message_id is None
+    assert parsed.suggested_post_message is None
     client.get_messages.assert_not_awaited()
 
 

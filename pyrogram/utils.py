@@ -35,6 +35,7 @@ from typing import Dict, List, Optional, Union
 import pyrogram
 from pyrogram.env import env_flag
 from pyrogram import enums, raw, types
+from pyrogram.errors import ChannelInvalid, ChannelPrivate, MessageIdsEmpty, PeerIdInvalid
 from pyrogram.file_id import DOCUMENT_TYPES, PHOTO_TYPES, FileId, FileType
 from pyrogram.types.messages_and_media.message import Str
 
@@ -160,6 +161,22 @@ async def get_input_stargift(client: "pyrogram.Client", owned_gift_id: str) -> "
         )
 
 
+async def get_replied_message(
+    client: "pyrogram.Client",
+    chat_id: Union[int, str],
+    message_id: Optional[int],
+    replies: int = 1
+) -> Optional["types.Message"]:
+    """Get the message a reply points to, or None when there is no id or no access to it"""
+    if message_id is None:
+        return None
+
+    try:
+        return await client.get_messages(chat_id=chat_id, message_ids=message_id, replies=replies)
+    except (ChannelPrivate, ChannelInvalid, MessageIdsEmpty, PeerIdInvalid):
+        return None
+
+
 async def parse_messages(
     client: "pyrogram.Client",
     messages: Union["raw.base.messages.Messages", "raw.base.Updates"],
@@ -241,13 +258,12 @@ async def parse_messages(
                         else:
                             continue
 
-                        reply_messages.append(
-                            await client.get_messages(
-                                chat_id=reply_chat_id,
-                                message_ids=reply_header.reply_to_msg_id,
-                                replies=replies - 1
-                            )
+                        reply = await get_replied_message(
+                            client, reply_chat_id, reply_header.reply_to_msg_id, replies=replies - 1
                         )
+
+                        if reply is not None:
+                            reply_messages.append(reply)
 
                 for message in parsed_messages:
                     reply_to = messages_with_replies.get(message.id, None)
