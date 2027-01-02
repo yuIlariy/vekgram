@@ -45,7 +45,7 @@ async def _send_widget_media(
             peer=await client.resolve_peer(chat_id),
             media=media,
             silent=disable_notification or None,
-            reply_to=await utils.get_reply_to(client, reply_parameters, message_thread_id),
+            reply_to=await utils.get_reply_to(client, reply_parameters, message_thread_id, chat_id=chat_id),
             random_id=client.rnd_id(),
             noforwards=protect_content,
             allow_paid_floodskip=allow_paid_broadcast,

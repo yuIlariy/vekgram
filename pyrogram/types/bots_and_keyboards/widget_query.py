@@ -125,7 +125,7 @@ class WidgetQuery(Object, Update):
         return WidgetQuery(
             client=client,
             id=str(update.query_id),
-            from_user=types.User._parse(client, users.get(update.user_id)),
+            from_user=types.User._from_id(client, update.user_id, users),
             chat_instance=str(update.chat_instance),
             type=await types.WidgetQueryType._parse(client, update.query_type, update.wallet_card, users, chats),
             data=_decode(update.data),

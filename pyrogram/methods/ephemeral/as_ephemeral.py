@@ -17,7 +17,7 @@
 #  along with Pyrogram.  If not, see <http://www.gnu.org/licenses/>.
 
 import logging
-from typing import Optional
+from typing import Optional, Union
 
 import pyrogram
 from pyrogram import utils
@@ -43,6 +43,31 @@ UNSUPPORTED = (
     "update_stickersets_order",
     "no_webpage",
 )
+
+
+def _answers_query_only(parameters: Optional["types.EphemeralMessageParameters"]) -> bool:
+    """Whether the callback query alone tells Telegram where the message goes"""
+    return parameters is not None and parameters.receiver_user_id is None
+
+
+async def ephemeral_peer(
+    client: "pyrogram.Client",
+    chat_id: Union[int, str],
+    parameters: Optional["types.EphemeralMessageParameters"]
+) -> Optional["raw.base.InputPeer"]:
+    """The peer of a send request, or None when the callback query stands in for it.
+
+    The query may come from a chat the bot cannot resolve, like that of an inline message.
+    """
+    return None if _answers_query_only(parameters) else await client.resolve_peer(chat_id)
+
+
+def upload_chat(
+    chat_id: Union[int, str],
+    parameters: Optional["types.EphemeralMessageParameters"]
+) -> Union[int, str]:
+    """The chat to upload media in before the send request is made"""
+    return "me" if _answers_query_only(parameters) else chat_id
 
 
 async def as_ephemeral(
@@ -81,7 +106,7 @@ async def as_ephemeral(
         )
 
     return raw.functions.ephemeral.SendMessage(
-        peer=request.peer,
+        peer=None if _answers_query_only(parameters) else request.peer,
         receiver_id=(
             utils.input_peer_to_input_user(await client.resolve_peer(parameters.receiver_user_id))
             if parameters.receiver_user_id is not None

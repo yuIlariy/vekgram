@@ -46,7 +46,7 @@ class PurchasedPaidMedia(Object, Update):
     @staticmethod
     def _parse(client, purchased_media: "raw.types.UpdateBotPurchasedPaidMedia", users) -> "PurchasedPaidMedia":
         return PurchasedPaidMedia(
-            from_user=types.User._parse(client, users.get(purchased_media.user_id)),
+            from_user=types.User._from_id(client, purchased_media.user_id, users),
             payload=purchased_media.payload
         )
 

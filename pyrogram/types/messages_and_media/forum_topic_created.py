@@ -61,9 +61,11 @@ class ForumTopicCreated(Object):
     @staticmethod
     def _parse(message: "raw.base.Message") -> "ForumTopicCreated":
         custom_emoji_id = getattr(message.action, "icon_emoji_id", None)
+        # in a private chat with a bot the topic has an id of its own, named in the reply header
+        topic_id = getattr(getattr(message, "reply_to", None), "reply_to_top_id", None)
 
         return ForumTopicCreated(
-            id=getattr(message, "id", None),
+            id=topic_id or getattr(message, "id", None),
             title=getattr(message.action, "title", None),
             icon_color=getattr(message.action, "icon_color", None),
             custom_emoji_id=str(custom_emoji_id) if custom_emoji_id else None,

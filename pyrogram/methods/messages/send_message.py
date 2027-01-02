@@ -5,7 +5,7 @@ import pyrogram
 from pyrogram import raw, utils, enums
 from pyrogram import types
 
-from ..ephemeral.as_ephemeral import as_ephemeral
+from ..ephemeral.as_ephemeral import as_ephemeral, ephemeral_peer, upload_chat
 
 
 class SendMessage:
@@ -197,18 +197,20 @@ class SendMessage:
 
         if rich_text is not None:
             rich_message = await utils.build_input_rich_message(
-                self, rich_text, rich_text_parse_mode, rich_text_media, chat_id
+                self, rich_text, rich_text_parse_mode, rich_text_media,
+                upload_chat(chat_id, ephemeral_message_parameters)
             )
             r = await self.invoke(
                 await as_ephemeral(self, ephemeral_message_parameters, raw.functions.messages.SendMessage(
-                    peer=await self.resolve_peer(chat_id),
+                    peer=await ephemeral_peer(self, chat_id, ephemeral_message_parameters),
                     silent=disable_notification if disable_notification is not None else None,
                     no_webpage=disable_web_page_preview if disable_web_page_preview is not None else None,
                     reply_to=await utils.get_reply_to(
                         self,
                         reply_parameters,
                         message_thread_id,
-                        direct_messages_topic_id=direct_messages_topic_id
+                        direct_messages_topic_id=direct_messages_topic_id,
+                        chat_id=chat_id
                     ),
                     random_id=self.rnd_id(),
                     schedule_date=utils.datetime_to_timestamp(schedule_date),
@@ -255,13 +257,14 @@ class SendMessage:
 
             plain_text, entities = (await utils.parse_text_entities(self, text, parse_mode, entities)).values()
             request = dict(
-                peer=await self.resolve_peer(chat_id),
+                peer=await ephemeral_peer(self, chat_id, ephemeral_message_parameters),
                 silent=disable_notification if disable_notification is not None else None,
                 reply_to=await utils.get_reply_to(
                     self,
                     reply_parameters,
                     message_thread_id,
-                    direct_messages_topic_id=direct_messages_topic_id
+                    direct_messages_topic_id=direct_messages_topic_id,
+                    chat_id=chat_id
                 ),
                 random_id=self.rnd_id(),
                 schedule_date=utils.datetime_to_timestamp(schedule_date),
@@ -336,6 +339,9 @@ class SendMessage:
                 date=utils.timestamp_to_datetime(r.date),
                 outgoing=r.out,
                 reply_to_message_id=reply_parameters.message_id if reply_parameters else None,
+                reply_to_top_message_id=message_thread_id,
+                topic_message=True if message_thread_id else None,
+                message_thread_id=message_thread_id,
                 reply_markup=reply_markup,
                 entities=parsed_entities,
                 media=enums.MessageMediaType.WEB_PAGE if web_page else None,

@@ -79,7 +79,7 @@ class ChosenInlineResult(Object, Update):
 
         return ChosenInlineResult(
             result_id=str(chosen_inline_result.id),
-            from_user=types.User._parse(client, users[chosen_inline_result.user_id]),
+            from_user=types.User._from_id(client, chosen_inline_result.user_id, users),
             query=chosen_inline_result.query,
             location=types.Location._parse(chosen_inline_result.geo) if chosen_inline_result.geo else None,
             inline_message_id=inline_message_id

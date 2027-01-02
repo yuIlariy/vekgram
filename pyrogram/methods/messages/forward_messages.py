@@ -176,7 +176,8 @@ class ForwardMessages:
                     self,
                     reply_parameters,
                     message_thread_id,
-                    direct_messages_topic_id=direct_messages_topic_id
+                    direct_messages_topic_id=direct_messages_topic_id,
+                    chat_id=chat_id
                 ),
                 suggested_post=suggested_post_parameters.write() if suggested_post_parameters else None,
                 with_my_score=with_my_score,

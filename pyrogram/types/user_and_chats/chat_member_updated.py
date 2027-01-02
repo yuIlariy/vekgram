@@ -107,7 +107,7 @@ class ChatMemberUpdated(Object, Update):
 
         return ChatMemberUpdated(
             chat=types.Chat._parse_chat(client, chats[chat_id]),
-            from_user=types.User._parse(client, users[update.actor_id]),
+            from_user=types.User._from_id(client, update.actor_id, users),
             via_chat_folder_invite_link=getattr(update, "via_chatlist", None),
             date=utils.timestamp_to_datetime(update.date),
             old_chat_member=old_chat_member,

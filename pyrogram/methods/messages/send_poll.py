@@ -364,6 +364,7 @@ class SendPoll:
                     reply_parameters,
                     message_thread_id,
                     direct_messages_topic_id=direct_messages_topic_id,
+                    chat_id=chat_id
                 ),
                 random_id=self.rnd_id(),
                 schedule_date=utils.datetime_to_timestamp(schedule_date),

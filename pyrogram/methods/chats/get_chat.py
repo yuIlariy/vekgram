@@ -77,10 +77,14 @@ class GetChat:
 
             await self.fetch_peers([r.chat])
 
+            if isinstance(r.chat, (raw.types.ChatForbidden, raw.types.ChannelForbidden, raw.types.CommunityForbidden)):
+                # the account was removed from it, so there is nothing more to ask for
+                return types.Chat._parse_chat(self, r.chat)
+
             if isinstance(r.chat, raw.types.Chat):
                 chat_id = -r.chat.id
 
-            if isinstance(r.chat, raw.types.Channel):
+            if isinstance(r.chat, (raw.types.Channel, raw.types.Community)):
                 chat_id = utils.get_channel_id(r.chat.id)
 
         peer = await self.resolve_peer(chat_id)

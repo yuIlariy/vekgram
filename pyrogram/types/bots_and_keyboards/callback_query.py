@@ -138,7 +138,7 @@ class CallbackQuery(Object, Update):
 
         return CallbackQuery(
             id=str(callback_query.query_id),
-            from_user=types.User._parse(client, users[callback_query.user_id]),
+            from_user=types.User._from_id(client, callback_query.user_id, users),
             message=message,
             inline_message_id=inline_message_id,
             chat_instance=(

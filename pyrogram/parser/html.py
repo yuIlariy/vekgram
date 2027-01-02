@@ -89,14 +89,14 @@ class Parser(HTMLParser):
             custom_emoji_id = attrs.get("emoji-id") or attrs.get("id")
 
             try:
-                extra["document_id"] = int(custom_emoji_id)
+                extra["document_id"] = self._parse_int(custom_emoji_id, 64)
             except (TypeError, ValueError):
                 return
 
             entity = raw.types.MessageEntityCustomEmoji
         elif tag == "tg-time":
             try:
-                extra["date"] = int(attrs.get("unix"))
+                extra["date"] = self._parse_int(attrs.get("unix"), 32)
             except (TypeError, ValueError):
                 return
 
@@ -131,6 +131,15 @@ class Parser(HTMLParser):
         else:
             if not self.tag_entities[tag]:
                 self.tag_entities.pop(tag)
+
+    @staticmethod
+    def _parse_int(value, bits):
+        number = int(value)
+
+        if number.bit_length() >= bits:
+            raise ValueError(f"{value} does not fit a signed {bits}-bit field")
+
+        return number
 
     @staticmethod
     def _parse_date_time_format(extra, date_time_format):

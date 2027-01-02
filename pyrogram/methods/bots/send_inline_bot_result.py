@@ -126,7 +126,8 @@ class SendInlineBotResult:
                     self,
                     reply_parameters,
                     message_thread_id,
-                    direct_messages_topic_id
+                    direct_messages_topic_id,
+                    chat_id=chat_id
                 ),
                 background=background if background is not None else None,
                 clear_draft=clear_draft if clear_draft is not None else None,

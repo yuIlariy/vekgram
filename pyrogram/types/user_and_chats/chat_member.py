@@ -128,25 +128,25 @@ class ChatMember(Object):
             return ChatMember(
                 status=enums.ChatMemberStatus.MEMBER,
                 tag=member.rank,
-                user=types.User._parse(client, users[member.user_id]),
+                user=types.User._from_id(client, member.user_id, users),
                 joined_date=utils.timestamp_to_datetime(member.date),
-                invited_by=types.User._parse(client, users[member.inviter_id]),
+                invited_by=types.User._from_id(client, member.inviter_id, users),
                 client=client
             )
         elif isinstance(member, raw.types.ChatParticipantAdmin):
             return ChatMember(
                 status=enums.ChatMemberStatus.ADMINISTRATOR,
                 tag=member.rank,
-                user=types.User._parse(client, users[member.user_id]),
+                user=types.User._from_id(client, member.user_id, users),
                 joined_date=utils.timestamp_to_datetime(member.date),
-                invited_by=types.User._parse(client, users[member.inviter_id]),
+                invited_by=types.User._from_id(client, member.inviter_id, users),
                 client=client
             )
         elif isinstance(member, raw.types.ChatParticipantCreator):
             return ChatMember(
                 status=enums.ChatMemberStatus.OWNER,
                 tag=member.rank,
-                user=types.User._parse(client, users[member.user_id]),
+                user=types.User._from_id(client, member.user_id, users),
                 client=client
             )
 
@@ -155,7 +155,7 @@ class ChatMember(Object):
             return ChatMember(
                 status=enums.ChatMemberStatus.MEMBER,
                 tag=member.rank,
-                user=types.User._parse(client, users[member.user_id]),
+                user=types.User._from_id(client, member.user_id, users),
                 joined_date=utils.timestamp_to_datetime(member.date),
                 subscription_until_date=utils.timestamp_to_datetime(getattr(member, "subscription_until_date", None)),
                 client=client
@@ -164,11 +164,11 @@ class ChatMember(Object):
             return ChatMember(
                 status=enums.ChatMemberStatus.ADMINISTRATOR,
                 tag=member.rank,
-                user=types.User._parse(client, users[member.user_id]),
+                user=types.User._from_id(client, member.user_id, users),
                 joined_date=utils.timestamp_to_datetime(member.date),
-                promoted_by=types.User._parse(client, users[member.promoted_by]),
+                promoted_by=types.User._from_id(client, member.promoted_by, users),
                 invited_by=(
-                    types.User._parse(client, users[member.inviter_id])
+                    types.User._from_id(client, member.inviter_id, users)
                     if member.inviter_id else None
                 ),
                 custom_title=member.rank,
@@ -181,7 +181,7 @@ class ChatMember(Object):
             peer_id = utils.get_raw_peer_id(peer)
 
             user = (
-                types.User._parse(client, users[peer_id])
+                types.User._from_id(client, peer_id, users)
                 if isinstance(peer, raw.types.PeerUser) else None
             )
 
@@ -206,7 +206,7 @@ class ChatMember(Object):
                 ),
                 joined_date=utils.timestamp_to_datetime(member.date),
                 is_member=not member.left,
-                restricted_by=types.User._parse(client, users[member.kicked_by]),
+                restricted_by=types.User._from_id(client, member.kicked_by, users),
                 permissions=types.ChatPermissions._parse(member.banned_rights),
                 client=client
             )
@@ -214,7 +214,7 @@ class ChatMember(Object):
             return ChatMember(
                 status=enums.ChatMemberStatus.OWNER,
                 tag=member.rank,
-                user=types.User._parse(client, users[member.user_id]),
+                user=types.User._from_id(client, member.user_id, users),
                 custom_title=member.rank,
                 privileges=types.ChatAdministratorRights._parse(member.admin_rights),
                 client=client
@@ -224,7 +224,7 @@ class ChatMember(Object):
             peer_id = utils.get_raw_peer_id(peer)
 
             user = (
-                types.User._parse(client, users[peer_id])
+                types.User._from_id(client, peer_id, users)
                 if isinstance(peer, raw.types.PeerUser) else None
             )
 
@@ -243,9 +243,9 @@ class ChatMember(Object):
             return ChatMember(
                 status=enums.ChatMemberStatus.MEMBER,
                 tag=member.rank,
-                user=types.User._parse(client, users[member.user_id]),
+                user=types.User._from_id(client, member.user_id, users),
                 joined_date=utils.timestamp_to_datetime(member.date),
-                invited_by=types.User._parse(client, users[member.inviter_id]),
+                invited_by=types.User._from_id(client, member.inviter_id, users),
                 subscription_until_date=utils.timestamp_to_datetime(getattr(member, "subscription_until_date", None)),
                 client=client
             )

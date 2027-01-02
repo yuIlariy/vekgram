@@ -20,7 +20,7 @@ from datetime import datetime
 from typing import Dict, List, Optional
 
 import pyrogram
-from pyrogram import raw, types, utils
+from pyrogram import enums, raw, types, utils
 from ..object import Object
 from ..update import Update
 
@@ -71,7 +71,9 @@ class MessageReactionCountUpdated(Object, Update):
         raw_peer_id = utils.get_raw_peer_id(update.peer)
 
         if peer_id > 0:
-            chat = types.Chat._parse_user_chat(client, users[raw_peer_id])
+            chat = types.Chat._parse_user_chat(client, users.get(raw_peer_id)) or types.Chat(
+                id=peer_id, type=enums.ChatType.PRIVATE, client=client
+            )
         else:
             chat = types.Chat._parse_chat(client, chats[raw_peer_id])
 
