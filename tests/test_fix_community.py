@@ -20,8 +20,10 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 import pyrogram
-from pyrogram import raw, types
+from pyrogram import enums, raw, types
 from pyrogram.storage import get_input_peer
 
 COMMUNITY_ID = 5
@@ -55,6 +57,44 @@ class PeerStorage:
             raise KeyError(peer_id)
 
         return get_input_peer(*self.rows[peer_id])
+
+
+def make_invite_client(chat):
+    client = make_client()
+    client.INVITE_LINK_RE = pyrogram.Client.INVITE_LINK_RE
+    client.fetch_peers = AsyncMock()
+    client.resolve_peer = AsyncMock(
+        return_value=raw.types.InputPeerChannel(channel_id=COMMUNITY_ID, access_hash=99)
+    )
+    client.invoke.side_effect = [
+        raw.types.ChatInviteAlready(chat=chat),
+        raw.types.messages.Chats(chats=[chat]),
+    ]
+
+    return client
+
+
+async def test_an_invite_link_of_a_joined_community_gives_the_community():
+    client = make_invite_client(make_community())
+
+    chat = await pyrogram.Client.get_chat(client, "https://t.me/+abcdefabcdef", force_full=False)
+
+    client.resolve_peer.assert_awaited_once_with(COMMUNITY_CHAT_ID)
+    assert (chat.id, chat.type) == (COMMUNITY_CHAT_ID, enums.ChatType.COMMUNITY)
+
+
+@pytest.mark.parametrize("forbidden, chat_id", [
+    (raw.types.ChatForbidden(id=5, title="gone"), -5),
+    (raw.types.ChannelForbidden(id=5, access_hash=1, title="gone"), COMMUNITY_CHAT_ID),
+    (raw.types.CommunityForbidden(id=5, title="gone"), COMMUNITY_CHAT_ID),
+])
+async def test_an_invite_link_of_a_chat_the_account_was_removed_from(forbidden, chat_id):
+    client = make_invite_client(forbidden)
+
+    chat = await pyrogram.Client.get_chat(client, "https://t.me/+abcdefabcdef")
+
+    assert (chat.id, chat.title, chat.is_banned) == (chat_id, "gone", True)
+    client.resolve_peer.assert_not_awaited()
 
 
 def test_parsed_community_chat_uses_channel_form_id():
