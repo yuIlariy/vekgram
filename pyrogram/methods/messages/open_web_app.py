@@ -83,7 +83,8 @@ class OpenWebApp:
                     client=self,
                     reply_parameters=reply_parameters,
                     message_thread_id=message_thread_id,
-                    direct_messages_topic_id=direct_messages_topic_id
+                    direct_messages_topic_id=direct_messages_topic_id,
+                    chat_id=chat_id
                 ),
 
             )

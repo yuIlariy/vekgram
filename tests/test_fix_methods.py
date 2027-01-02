@@ -20,6 +20,7 @@ import asyncio
 
 import pytest
 
+import pyrogram
 from pyrogram import enums, raw, types, utils
 from pyrogram.methods.auth.send_phone_number_code import SendPhoneNumberCode
 from pyrogram.methods.bots import get_game_high_scores as ghs_module
@@ -117,6 +118,95 @@ async def test_as_ephemeral_with_only_callback_query_id_targets_empty_user():
     request = await as_ephemeral(_Client(), params, _send_message())
     assert isinstance(request.receiver_id, raw.types.InputUserEmpty)
     request.write()
+
+
+class _TopicClient(_Client):
+    peers = {
+        1: raw.types.InputPeerUser(user_id=1, access_hash=2),
+        -1001: raw.types.InputPeerChannel(channel_id=1, access_hash=2),
+        "me": raw.types.InputPeerSelf(),
+    }
+    link_preview_options = None
+
+    def __init__(self, is_bot=True):
+        super().__init__()
+        self.me = types.User(id=9, is_bot=is_bot)
+
+    async def resolve_peer(self, peer_id):
+        return self.peers[peer_id]
+
+
+@pytest.mark.parametrize("is_bot, chat_id, header", [
+    (True, 1, (0, 3507)),
+    (True, -1001, (3507, None)),
+    (False, 1, (3507, 3507)),
+    (False, -1001, (3507, None)),
+])
+async def test_the_header_that_puts_a_message_in_a_topic(is_bot, chat_id, header):
+    client = _TopicClient(is_bot)
+
+    with pytest.raises(_Captured):
+        await pyrogram.Client.send_message(client, chat_id, "hi", message_thread_id=3507)
+
+    reply_to = client.queries[0].reply_to
+    assert (reply_to.reply_to_msg_id, reply_to.top_msg_id) == header
+
+
+async def test_a_short_answer_keeps_the_topic_it_was_sent_to():
+    client = _TopicClient()
+
+    async def invoke(query, **kwargs):
+        return raw.types.UpdateShortSentMessage(id=8, pts=1, pts_count=1, date=1, out=True)
+
+    client.invoke = invoke
+
+    message = await pyrogram.Client.send_message(client, 1, "hi", message_thread_id=3507)
+    assert (message.message_thread_id, message.topic_message) == (3507, True)
+
+    message = await pyrogram.Client.send_message(client, 1, "hi")
+    assert (message.message_thread_id, message.topic_message) == (None, None)
+
+
+@pytest.mark.parametrize("send", [
+    lambda client, **kwargs: pyrogram.Client.send_message(client, "unknown", "hi", **kwargs),
+    lambda client, **kwargs: pyrogram.Client.send_rich_message(client, "unknown", "hi", **kwargs),
+    lambda client, **kwargs: pyrogram.Client.send_location(client, "unknown", 1.0, 2.0, **kwargs),
+    lambda client, **kwargs: pyrogram.Client.send_contact(client, "unknown", "+1", "n", **kwargs),
+])
+async def test_an_answer_to_a_callback_query_needs_no_known_chat(send):
+    client = _TopicClient()
+
+    with pytest.raises(_Captured):
+        await send(client, ephemeral_message_parameters=types.EphemeralMessageParameters(callback_query_id="5"))
+
+    request = client.queries[0]
+    assert isinstance(request, raw.functions.ephemeral.SendMessage)
+    assert request.peer is None and request.query_id == 5
+    request.write()
+
+
+async def test_the_cover_of_such_an_answer_is_uploaded_in_the_bots_own_chat():
+    client = _TopicClient()
+
+    with pytest.raises(_Captured):
+        await pyrogram.Client.send_video(
+            client, "unknown", "video", video_cover="https://e.org/cover.jpg",
+            ephemeral_message_parameters=types.EphemeralMessageParameters(callback_query_id="5")
+        )
+
+    assert isinstance(client.queries[0].peer, raw.types.InputPeerSelf)
+
+
+async def test_an_ephemeral_message_with_a_receiver_keeps_its_chat():
+    client = _TopicClient()
+
+    with pytest.raises(_Captured):
+        await pyrogram.Client.send_message(
+            client, -1001, "hi",
+            ephemeral_message_parameters=types.EphemeralMessageParameters(receiver_user_id=1, callback_query_id="5")
+        )
+
+    assert isinstance(client.queries[0].peer, raw.types.InputPeerChannel)
 
 
 async def test_as_ephemeral_without_receiver_or_query_raises():

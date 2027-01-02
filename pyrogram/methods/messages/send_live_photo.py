@@ -22,7 +22,7 @@ from typing import BinaryIO, Callable, List, Optional, Union
 import pyrogram
 from pyrogram import enums, raw, types, utils
 
-from ..ephemeral.as_ephemeral import as_ephemeral
+from ..ephemeral.as_ephemeral import as_ephemeral, ephemeral_peer, upload_chat
 
 
 class SendLivePhoto:
@@ -169,7 +169,7 @@ class SendLivePhoto:
             has_spoiler=has_spoiler
         ).write(
             client=self,
-            chat_id=chat_id,
+            chat_id=upload_chat(chat_id, ephemeral_message_parameters),
             width=width,
             height=height,
             progress=progress,
@@ -180,14 +180,15 @@ class SendLivePhoto:
 
         r = await self.invoke(
             await as_ephemeral(self, ephemeral_message_parameters, raw.functions.messages.SendMedia(
-                peer=await self.resolve_peer(chat_id),
+                peer=await ephemeral_peer(self, chat_id, ephemeral_message_parameters),
                 media=media,
                 silent=disable_notification if disable_notification is not None else None,
                 reply_to=await utils.get_reply_to(
                     self,
                     reply_parameters,
                     message_thread_id,
-                    direct_messages_topic_id=direct_messages_topic_id
+                    direct_messages_topic_id=direct_messages_topic_id,
+                    chat_id=chat_id
                 ),
                 random_id=self.rnd_id(),
                 schedule_date=utils.datetime_to_timestamp(schedule_date),

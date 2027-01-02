@@ -5,7 +5,7 @@ import pyrogram
 from pyrogram import raw, utils, enums
 from pyrogram import types
 
-from ..ephemeral.as_ephemeral import as_ephemeral
+from ..ephemeral.as_ephemeral import as_ephemeral, ephemeral_peer, upload_chat
 
 
 class SendRichMessage:
@@ -148,12 +148,13 @@ class SendRichMessage:
                 await app.send_rich_message(chat_id, "**Hello** __world__!")
         """
         rich_message = await utils.build_input_rich_message(
-            self, rich_text, parse_mode or self.parse_mode, media, chat_id
+            self, rich_text, parse_mode or self.parse_mode, media,
+            upload_chat(chat_id, ephemeral_message_parameters)
         )
 
         r = await self.invoke(
             await as_ephemeral(self, ephemeral_message_parameters, raw.functions.messages.SendMessage(
-                peer=await self.resolve_peer(chat_id),
+                peer=await ephemeral_peer(self, chat_id, ephemeral_message_parameters),
                 message="",
                 random_id=self.rnd_id(),
                 no_webpage=disable_web_page_preview if disable_web_page_preview is not None else None,
@@ -164,7 +165,8 @@ class SendRichMessage:
                     self,
                     reply_parameters,
                     message_thread_id,
-                    direct_messages_topic_id=direct_messages_topic_id
+                    direct_messages_topic_id=direct_messages_topic_id,
+                    chat_id=chat_id
                 ),
                 reply_markup=await reply_markup.write(self) if reply_markup else None,
                 schedule_date=utils.datetime_to_timestamp(schedule_date),

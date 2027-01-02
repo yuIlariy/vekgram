@@ -149,7 +149,8 @@ class ForwardStory:
                 reply_to=await utils.get_reply_to(
                     self,
                     reply_parameters,
-                    message_thread_id
+                    message_thread_id,
+                    chat_id=chat_id
                 ),
                 allow_paid_stars=paid_message_star_count if paid_message_star_count is not None else None,
                 allow_paid_floodskip=allow_paid_broadcast if allow_paid_broadcast is not None else None,

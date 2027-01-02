@@ -6,7 +6,7 @@ from pyrogram import raw, enums
 from pyrogram import types
 from pyrogram import utils
 
-from ..ephemeral.as_ephemeral import as_ephemeral
+from ..ephemeral.as_ephemeral import as_ephemeral, ephemeral_peer
 
 
 class SendCachedMedia:
@@ -190,14 +190,15 @@ class SendCachedMedia:
 
         r = await self.invoke(
             await as_ephemeral(self, ephemeral_message_parameters, raw.functions.messages.SendMedia(
-                peer=await self.resolve_peer(chat_id),
+                peer=await ephemeral_peer(self, chat_id, ephemeral_message_parameters),
                 media=utils.get_input_media_from_file_id(file_id, has_spoiler=has_spoiler),
                 silent=disable_notification if disable_notification is not None else None,
                 reply_to=await utils.get_reply_to(
                     self,
                     reply_parameters,
                     message_thread_id,
-                    direct_messages_topic_id=direct_messages_topic_id
+                    direct_messages_topic_id=direct_messages_topic_id,
+                    chat_id=chat_id
                 ),
                 random_id=self.rnd_id(),
                 schedule_date=utils.datetime_to_timestamp(schedule_date),

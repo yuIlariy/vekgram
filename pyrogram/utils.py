@@ -557,7 +557,8 @@ async def get_reply_to(
     client: "pyrogram.Client",
     reply_parameters: Optional["types.ReplyParameters"] = None,
     message_thread_id: Optional[int] = None,
-    direct_messages_topic_id: Optional[int] = None
+    direct_messages_topic_id: Optional[int] = None,
+    chat_id: Optional[Union[int, str]] = None
 ) -> Optional[Union[raw.types.InputReplyToMessage, raw.types.InputReplyToStory, raw.types.InputReplyToMonoForum, raw.types.InputReplyToEphemeralMessage]]:
     """Get InputReply for reply_to argument"""
     if reply_parameters:
@@ -606,6 +607,18 @@ async def get_reply_to(
             )
 
     if message_thread_id:
+        peer = await client.resolve_peer(chat_id) if chat_id is not None else None
+
+        if isinstance(peer, (raw.types.InputPeerUser, raw.types.InputPeerUserFromMessage)):
+            # A topic of a private chat has the id of its first message for the user only. For the
+            # bot that id names no message or an unrelated one, so it gives the topic alone.
+            is_bot = client.me is not None and client.me.is_bot
+
+            return raw.types.InputReplyToMessage(
+                reply_to_msg_id=0 if is_bot else message_thread_id,
+                top_msg_id=message_thread_id
+            )
+
         return raw.types.InputReplyToMessage(
             reply_to_msg_id=message_thread_id
         )
