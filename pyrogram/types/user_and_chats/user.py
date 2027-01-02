@@ -723,6 +723,11 @@ class User(Object, Update):
         )
 
     @staticmethod
+    def _from_id(client, user_id: int, users: dict) -> "User":
+        """Parse a user an update names, or build one with only the id if Telegram left it out"""
+        return User._parse(client, users.get(user_id)) or User(id=user_id, client=client)
+
+    @staticmethod
     async def _parse_full(client, user: "raw.types.UserFull", users: dict, chats: dict) -> Optional["User"]:
         parsed_user = User._parse(client, users[user.id])
         parsed_user.raw = user

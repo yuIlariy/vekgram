@@ -58,7 +58,7 @@ class ManagedBotUpdated(Object, Update):
             return
 
         return ManagedBotUpdated(
-            user=types.User._parse(client, users.get(managed_bot_updated.user_id)),
-            bot=types.User._parse(client, users.get(managed_bot_updated.bot_id))
+            user=types.User._from_id(client, managed_bot_updated.user_id, users),
+            bot=types.User._from_id(client, managed_bot_updated.bot_id, users)
         )
 

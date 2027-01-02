@@ -20,9 +20,77 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 import pyrogram
-from pyrogram import raw, types
+from pyrogram import enums, raw, types
 from pyrogram.file_id import FileId, FileType
+
+
+def _group():
+    return raw.types.Chat(
+        id=7, title="g", photo=raw.types.ChatPhotoEmpty(), participants_count=2, date=1, version=1
+    )
+
+
+@pytest.mark.parametrize("users", [{}, {5: raw.types.UserEmpty(id=5)}])
+async def test_an_update_whose_user_is_missing_still_names_the_user(users):
+    client = SimpleNamespace(me=None)
+    peer = raw.types.PeerUser(user_id=5)
+    group = raw.types.PeerChat(chat_id=7)
+    inline_id = raw.types.InputBotInlineMessageID(dc_id=2, id=1, access_hash=1)
+
+    callback = await types.CallbackQuery._parse(client, raw.types.UpdateInlineBotCallbackQuery(
+        query_id=1, user_id=5, msg_id=inline_id, chat_instance=1, data=b"x"
+    ), users, {})
+    inline = types.InlineQuery._parse(client, raw.types.UpdateBotInlineQuery(
+        query_id=1, user_id=5, query="q", offset=""
+    ), users)
+    chosen = types.ChosenInlineResult._parse(client, raw.types.UpdateBotInlineSend(
+        user_id=5, query="q", id="1"
+    ), users)
+    checkout = await types.PreCheckoutQuery._parse(client, raw.types.UpdateBotPrecheckoutQuery(
+        query_id=1, user_id=5, payload=b"p", currency="XTR", total_amount=1
+    ), users)
+    request = types.ChatJoinRequest._parse(client, raw.types.UpdateBotChatInviteRequester(
+        peer=group, date=1, user_id=5, about="", qts=1,
+        invite=raw.types.ChatInviteExported(link="https://t.me/+a", admin_id=5, date=1)
+    ), users, {7: _group()})
+    member = types.ChatMemberUpdated._parse(client, raw.types.UpdateChatParticipant(
+        chat_id=7, date=1, actor_id=5, user_id=5, qts=1,
+        new_participant=raw.types.ChatParticipant(user_id=5, inviter_id=5, date=1)
+    ), users, {7: _group()})
+    reaction = types.MessageReactionUpdated._parse(client, raw.types.UpdateBotMessageReaction(
+        peer=peer, msg_id=1, date=1, actor=peer, old_reactions=[], new_reactions=[], qts=1
+    ), users, {})
+    count = types.MessageReactionCountUpdated._parse(client, raw.types.UpdateBotMessageReactions(
+        peer=peer, msg_id=1, date=1, reactions=[], qts=1
+    ), users, {})
+    purchase = types.PurchasedPaidMedia._parse(client, raw.types.UpdateBotPurchasedPaidMedia(
+        user_id=5, payload="p", qts=1
+    ), users)
+
+    named = [
+        callback.from_user, inline.from_user, chosen.from_user, checkout.from_user, request.from_user,
+        request.invite_link.creator, member.from_user, member.new_chat_member.user, reaction.user,
+        reaction.chat, count.chat, purchase.from_user
+    ]
+
+    assert [user.id for user in named] == [5] * len(named)
+    assert reaction.chat.type == count.chat.type == enums.ChatType.PRIVATE
+
+
+@pytest.mark.parametrize("reply_to, topic_id", [
+    (None, 942),
+    (raw.types.MessageReplyHeader(forum_topic=True, reply_to_top_id=3507), 3507),
+])
+def test_a_created_topic_has_the_id_messages_are_sent_with(reply_to, topic_id):
+    created = types.ForumTopicCreated._parse(raw.types.MessageService(
+        id=942, peer_id=raw.types.PeerUser(user_id=5), date=1, reply_to=reply_to,
+        action=raw.types.MessageActionTopicCreate(title="t", icon_color=1)
+    ))
+
+    assert created.id == topic_id
 
 
 def make_client():

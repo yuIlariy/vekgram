@@ -74,7 +74,7 @@ class SharedWidgetQuery(Object, Update):
         return SharedWidgetQuery(
             client=client,
             id=str(update.query_id),
-            from_user=types.User._parse(client, users.get(update.user_id)),
+            from_user=types.User._from_id(client, update.user_id, users),
             type=await types.WidgetQueryType._parse(client, update.query_type, update.wallet_card, users, chats),
             data=_decode(update.data),
             widget_id=str(update.widget_id),

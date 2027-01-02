@@ -78,7 +78,7 @@ class BusinessConnection(Object, Update):
 
         return BusinessConnection(
             id=connection.connection_id,
-            user=types.User._parse(client, users.get(connection.user_id)),
+            user=types.User._from_id(client, connection.user_id, users),
             dc_id=connection.dc_id,
             date=utils.timestamp_to_datetime(connection.date),
             is_enabled=not connection.disabled,

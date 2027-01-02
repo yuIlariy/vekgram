@@ -119,7 +119,7 @@ class ChatInviteLink(Object):
             return None
 
         creator = (
-            types.User._parse(client, users[invite.admin_id])
+            types.User._from_id(client, invite.admin_id, users)
             if users is not None
             else None
         )
